@@ -1653,10 +1653,25 @@ function VidoCutApp() {
   };
 
   const removeVoiceover = (id: string) => {
-    setVideoState(prev => ({
-      ...prev,
-      voiceovers: prev.voiceovers.filter(v => v.id !== id)
-    }));
+    setVideoState(prev => {
+      const removed = prev.voiceovers.find(v => v.id === id);
+      const voiceovers = prev.voiceovers.filter(v => v.id !== id);
+      // Deleting split-off audio gives the clip its own sound back, unless
+      // another extracted track for the same clip is still on the timeline.
+      const restoreClipId =
+        removed?.type === 'extracted' && removed.clipId &&
+        !voiceovers.some(v => v.type === 'extracted' && v.clipId === removed.clipId)
+          ? removed.clipId
+          : null;
+      return {
+        ...prev,
+        clips: restoreClipId
+          ? prev.clips.map(c => c.id === restoreClipId ? { ...c, muted: false } : c)
+          : prev.clips,
+        voiceovers
+      };
+    });
+    setSelectedVoiceoverId(cur => (cur === id ? null : cur));
   };
 
   // Project Export & Import File Handlers
@@ -1916,12 +1931,15 @@ function VidoCutApp() {
       } else if (e.code === 'Escape') {
         e.preventDefault();
         handleStop();
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedVoiceoverId && activeTab === 'voice') {
+        e.preventDefault();
+        removeVoiceover(selectedVoiceoverId);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, currentTime, totalDuration, selectedClip, videoState.clips]);
+  }, [isPlaying, currentTime, totalDuration, selectedClip, videoState.clips, selectedVoiceoverId, activeTab]);
 
   if (!isLoaded) {
     return (
@@ -2950,6 +2968,22 @@ function VidoCutApp() {
                             <span className="text-[9px] opacity-70 font-mono shrink-0 ml-auto">({vDur.toFixed(1)}s)</span>
                           </div>
 
+                          {isSelected && (
+                            <button
+                              type="button"
+                              title="Delete sound clip"
+                              aria-label={`Delete ${v.text || 'audio track'}`}
+                              className="absolute right-3 max-md:right-[min(26px,31%)] top-1/2 -translate-y-1/2 z-30 w-7 h-7 max-md:w-9 max-md:h-9 rounded-md bg-red-600/90 hover:bg-red-500 text-white flex items-center justify-center shadow"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeVoiceover(v.id);
+                              }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
                           {/* Right Trim/Resize Handle */}
                           <div 
                             className={cn(
@@ -3339,7 +3373,9 @@ function VidoCutApp() {
                         </div>
                         <button 
                           onClick={() => removeVoiceover(v.id)}
-                          className="p-2 text-slate-500 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all"
+                          title="Delete sound clip"
+                          aria-label={`Delete ${v.text || 'audio track'}`}
+                          className="p-2 min-w-11 min-h-11 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-500/10 transition-all"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
