@@ -22,6 +22,8 @@ export interface Voiceover {
   type: 'recorded' | 'ai' | 'extracted';
   text?: string;
   duration?: number;
+  /** Playback/export volume, 0–1. Missing = 1 (full). */
+  volume?: number;
 }
 
 export interface VideoClip {
@@ -33,6 +35,8 @@ export interface VideoClip {
   trimEnd: number;
   type: 'video' | 'image';
   muted?: boolean;
+  /** Volume of the clip's own soundtrack, 0–1. Missing = 1 (full). */
+  volume?: number;
 }
 
 export type WatermarkPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right' | 'center' | 'top-center' | 'bottom-center';

@@ -20,6 +20,9 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** Volume stored on a clip/voiceover (0–1); missing or invalid means full volume. */
+const volumeOf = (v?: number) => (typeof v === 'number' && isFinite(v) ? Math.min(1, Math.max(0, v)) : 1);
+
 const MAGIC_BASE = 'https://cookie.vegvisr.org';
 const DASHBOARD_BASE = 'https://dashboard.vegvisr.org';
 
@@ -569,6 +572,20 @@ function VidoCutApp() {
     }
   };
 
+  const setClipVolume = (clipId: string, volume: number) => {
+    setVideoState(prev => ({
+      ...prev,
+      clips: prev.clips.map(c => c.id === clipId ? { ...c, volume: volumeOf(volume) } : c)
+    }));
+  };
+
+  const setVoiceoverVolume = (id: string, volume: number) => {
+    setVideoState(prev => ({
+      ...prev,
+      voiceovers: prev.voiceovers.map(v => v.id === id ? { ...v, volume: volumeOf(volume) } : v)
+    }));
+  };
+
   const toggleMuteClip = (clipId: string) => {
     setVideoState(prev => ({
       ...prev,
@@ -768,6 +785,7 @@ function VidoCutApp() {
   useEffect(() => {
     if (videoRef.current && selectedClip) {
       videoRef.current.muted = !!selectedClip.muted;
+      videoRef.current.volume = volumeOf(selectedClip.volume);
       // When selected clip changes, we might need to seek to its trim start
       // but only if we are not already at the right global time
       const clipInfo = getClipAtTime(currentTime);
@@ -779,7 +797,7 @@ function VidoCutApp() {
         videoRef.current.currentTime = selectedClip.trimStart;
       }
     }
-  }, [selectedClipId, selectedClip?.muted]);
+  }, [selectedClipId, selectedClip?.muted, selectedClip?.volume]);
 
   // Voiceover: Recording
   const startRecording = async () => {
@@ -1430,7 +1448,7 @@ function VidoCutApp() {
       let audioIdx = 0;
 
       for (const clip of videoState.clips) {
-        if (clip.type !== 'video' || clip.muted) continue;
+        if (clip.type !== 'video' || clip.muted || volumeOf(clip.volume) === 0) continue;
         const source = clip.file || clip.url;
         if (!source) continue;
         const durationSec = clip.trimEnd - clip.trimStart;
@@ -1449,7 +1467,7 @@ function VidoCutApp() {
             startSec: getClipGlobalStart(clip.id),
             durationSec,
             sourceStartSec: clip.trimStart,
-            volume: 1,
+            volume: volumeOf(clip.volume),
           });
           audioIdx++;
         } catch (err) {
@@ -1459,7 +1477,7 @@ function VidoCutApp() {
 
       for (const v of videoState.voiceovers) {
         const vGlobalStart = getVoiceoverGlobalTime(v);
-        if (vGlobalStart === -1) continue;
+        if (vGlobalStart === -1 || volumeOf(v.volume) === 0) continue;
 
         let offset = 0;
         if (v.clipId && v.type === 'extracted') {
@@ -1476,7 +1494,7 @@ function VidoCutApp() {
             startSec: vGlobalStart,
             durationSec: v.duration || 10,
             sourceStartSec: offset,
-            volume: 1,
+            volume: volumeOf(v.volume),
           });
           audioIdx++;
         } catch (err) {
@@ -1891,6 +1909,7 @@ function VidoCutApp() {
 
       const audio = currentMap.get(v.id);
       if (!audio) return;
+      audio.volume = volumeOf(v.volume);
 
       const vDuration = v.duration || 5;
 
@@ -3257,6 +3276,24 @@ function VidoCutApp() {
                           </button>
                         </div>
 
+                        <div className={cn("p-3 bg-white/5 rounded-xl border border-white/10 space-y-2", selectedClip.muted && "opacity-50")}>
+                          <div className="flex items-center justify-between">
+                            <label htmlFor={`clip-volume-${selectedClip.id}`} className="text-xs font-bold text-slate-200">Volume</label>
+                            <span className="text-xs font-mono text-slate-400">{Math.round(volumeOf(selectedClip.volume) * 100)}%</span>
+                          </div>
+                          <input
+                            id={`clip-volume-${selectedClip.id}`}
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={Math.round(volumeOf(selectedClip.volume) * 100)}
+                            disabled={selectedClip.muted}
+                            onChange={(e) => setClipVolume(selectedClip.id, Number(e.target.value) / 100)}
+                            className="w-full accent-accent cursor-pointer disabled:cursor-not-allowed"
+                          />
+                        </div>
+
                         <button 
                           onClick={() => handleExtractAudio(selectedClip)}
                           className="w-full py-3 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 rounded-xl font-bold flex items-center justify-center gap-2 text-xs transition-all"
@@ -3358,7 +3395,8 @@ function VidoCutApp() {
                   <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-500">Timeline</h3>
                   <div className="space-y-3">
                     {videoState.voiceovers.map(v => (
-                      <div key={v.id} className="p-3 bg-white/5 rounded-xl border border-border flex items-center justify-between group">
+                      <div key={v.id} className="p-3 bg-white/5 rounded-xl border border-border space-y-2 group">
+                      <div className="flex items-center justify-between">
                         <div className="flex items-center gap-3">
                           <div className={cn("p-2 rounded-lg", v.type === 'ai' ? "bg-purple-500/20 text-purple-400" : v.type === 'extracted' ? "bg-amber-500/20 text-amber-400" : "bg-blue-500/20 text-blue-400")}>
                             {v.type === 'ai' ? <Wand2 className="w-4 h-4" /> : v.type === 'extracted' ? <Music className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
@@ -3379,6 +3417,21 @@ function VidoCutApp() {
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
+                      </div>
+                      <div className="flex items-center gap-3 pl-1">
+                        <Volume2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          aria-label={`Volume for ${v.text || 'audio track'}`}
+                          value={Math.round(volumeOf(v.volume) * 100)}
+                          onChange={(e) => setVoiceoverVolume(v.id, Number(e.target.value) / 100)}
+                          className="flex-1 accent-accent cursor-pointer"
+                        />
+                        <span className="w-9 text-right text-xs font-mono text-slate-400">{Math.round(volumeOf(v.volume) * 100)}%</span>
+                      </div>
                       </div>
                     ))}
                   </div>
