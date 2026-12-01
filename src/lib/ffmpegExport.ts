@@ -228,7 +228,7 @@ export function buildFfmpegCommand(videoInputName: string, durationSec: number, 
       `atrim=start=${srcStart.toFixed(3)}:end=${(srcStart + a.durationSec).toFixed(3)},` +
       `asetpts=PTS-STARTPTS,` +
       `adelay=${startMs}|${startMs},` +
-      `volume=${a.volume.toFixed(3)}` +
+      `volume=${a.volume.toFixed(5)}` +
       `[${label}]`
     );
     branchLabels.push(`[${label}]`);

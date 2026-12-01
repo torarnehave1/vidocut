@@ -23,6 +23,15 @@ function cn(...inputs: ClassValue[]) {
 /** Volume stored on a clip/voiceover (0–1); missing or invalid means full volume. */
 const volumeOf = (v?: number) => (typeof v === 'number' && isFinite(v) ? Math.min(1, Math.max(0, v)) : 1);
 
+/**
+ * Slider position (0–1) → amplitude gain on an even-sounding curve: every halving
+ * of the slider is −10 dB (heard as about half as loud). 100% = 0 dB, 50% ≈ −10 dB,
+ * 25% ≈ −20 dB, 10% ≈ −33 dB, 0% = silent. A linear mapping put most of the
+ * audible change in the bottom 30% of the slider.
+ */
+const VOLUME_CURVE_EXP = 10 / (20 * Math.log10(2)); // ≈ 1.661
+const gainOf = (v?: number) => Math.pow(volumeOf(v), VOLUME_CURVE_EXP);
+
 const MAGIC_BASE = 'https://cookie.vegvisr.org';
 const DASHBOARD_BASE = 'https://dashboard.vegvisr.org';
 
@@ -785,7 +794,7 @@ function VidoCutApp() {
   useEffect(() => {
     if (videoRef.current && selectedClip) {
       videoRef.current.muted = !!selectedClip.muted;
-      videoRef.current.volume = volumeOf(selectedClip.volume);
+      videoRef.current.volume = gainOf(selectedClip.volume);
       // When selected clip changes, we might need to seek to its trim start
       // but only if we are not already at the right global time
       const clipInfo = getClipAtTime(currentTime);
@@ -1467,7 +1476,7 @@ function VidoCutApp() {
             startSec: getClipGlobalStart(clip.id),
             durationSec,
             sourceStartSec: clip.trimStart,
-            volume: volumeOf(clip.volume),
+            volume: gainOf(clip.volume),
           });
           audioIdx++;
         } catch (err) {
@@ -1494,7 +1503,7 @@ function VidoCutApp() {
             startSec: vGlobalStart,
             durationSec: v.duration || 10,
             sourceStartSec: offset,
-            volume: volumeOf(v.volume),
+            volume: gainOf(v.volume),
           });
           audioIdx++;
         } catch (err) {
@@ -1909,7 +1918,7 @@ function VidoCutApp() {
 
       const audio = currentMap.get(v.id);
       if (!audio) return;
-      audio.volume = volumeOf(v.volume);
+      audio.volume = gainOf(v.volume);
 
       const vDuration = v.duration || 5;
 
