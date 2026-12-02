@@ -3,12 +3,12 @@ import {
   Play, Pause, Square, RotateCcw, SkipBack, Scissors, Mic, Type, Download,
   Trash2, Plus, Volume2, VolumeX, Music, Wand2, Upload, ChevronRight,
   ChevronLeft, X, Save, Image as ImageIcon, GripVertical, ZoomIn, ZoomOut, Maximize2,
-  Copy, AlignLeft, AlignCenter, AlignRight, Sliders, Sparkles, FolderDown, FolderUp, FolderOpen, MoreHorizontal
+  Copy, AlignLeft, AlignCenter, AlignRight, Sliders, Sparkles, FolderDown, FolderUp, FolderOpen, MoreHorizontal, Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'framer-motion';
 import { get, set } from 'idb-keyval';
 import { generateAIVoice } from './services/gemini';
-import { Subtitle, Voiceover, VideoState, VideoClip } from './types';
+import { Subtitle, Voiceover, VideoState, VideoClip, AudioTrack } from './types';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { Login } from './components/Login';
@@ -31,6 +31,38 @@ const volumeOf = (v?: number) => (typeof v === 'number' && isFinite(v) ? Math.mi
  */
 const VOLUME_CURVE_EXP = 10 / (20 * Math.log10(2)); // ≈ 1.661
 const gainOf = (v?: number) => Math.pow(volumeOf(v), VOLUME_CURVE_EXP);
+
+const newId = () => Math.random().toString(36).substr(2, 9);
+
+const DEFAULT_AUDIO_TRACK: AudioTrack = { id: 'audio-1', name: 'Voice 1' };
+
+/**
+ * Makes sure a project has at least one audio lane and that every voiceover sits on
+ * an existing lane. Projects saved before audio lanes existed get one "Voice 1" lane
+ * for their voiceovers, and each extracted clip soundtrack moves to a lane of its own.
+ */
+function normalizeAudioTracks(state: VideoState): VideoState {
+  const tracks: AudioTrack[] = state.audioTracks && state.audioTracks.length > 0
+    ? [...state.audioTracks]
+    : [DEFAULT_AUDIO_TRACK];
+  const ids = new Set(tracks.map(t => t.id));
+  const extractedTrackByClip = new Map<string, string>();
+  const voiceovers = (state.voiceovers || []).map(v => {
+    if (v.trackId && ids.has(v.trackId)) return v;
+    if (v.type === 'extracted' && !v.trackId) {
+      const key = v.clipId || v.id;
+      let trackId = extractedTrackByClip.get(key);
+      if (!trackId) {
+        trackId = newId();
+        extractedTrackByClip.set(key, trackId);
+        tracks.push({ id: trackId, name: v.text || 'Extracted Audio' });
+      }
+      return { ...v, trackId };
+    }
+    return { ...v, trackId: tracks[0].id };
+  });
+  return { ...state, audioTracks: tracks, voiceovers };
+}
 
 const MAGIC_BASE = 'https://cookie.vegvisr.org';
 const DASHBOARD_BASE = 'https://dashboard.vegvisr.org';
@@ -186,8 +218,26 @@ function VidoCutApp() {
     clips: [],
     subtitles: [],
     voiceovers: [],
+    audioTracks: [DEFAULT_AUDIO_TRACK],
     watermarkSize: 15,
   });
+
+  const audioTracks: AudioTrack[] = videoState.audioTracks && videoState.audioTracks.length > 0
+    ? videoState.audioTracks
+    : [DEFAULT_AUDIO_TRACK];
+  /** The lane a voiceover is drawn on: its own track, or the first lane if that track is gone. */
+  const trackIdOf = (v: Voiceover) =>
+    v.trackId && audioTracks.some(t => t.id === v.trackId) ? v.trackId : audioTracks[0].id;
+  const isTrackMuted = (v: Voiceover) => !!audioTracks.find(t => t.id === trackIdOf(v))?.muted;
+  // Lane that new recordings / uploads / AI voices go to. A ref as well, because the
+  // recorder's onstop callback is created before the user may switch lanes.
+  const [activeAudioTrackId, setActiveAudioTrackIdState] = useState<string>(DEFAULT_AUDIO_TRACK.id);
+  const activeAudioTrackIdRef = useRef<string>(DEFAULT_AUDIO_TRACK.id);
+  const setActiveAudioTrackId = (id: string) => {
+    activeAudioTrackIdRef.current = id;
+    setActiveAudioTrackIdState(id);
+  };
+  const activeTrackId = audioTracks.some(t => t.id === activeAudioTrackId) ? activeAudioTrackId : audioTracks[0].id;
 
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const selectedClip = videoState.clips.find(c => c.id === selectedClipId);
@@ -215,11 +265,11 @@ function VidoCutApp() {
             url: v.file ? URL.createObjectURL(v.file) : v.url
           }));
           
-          setVideoState({
+          setVideoState(normalizeAudioTracks({
             ...savedState,
             clips: clipsWithUrls,
             voiceovers: voiceoversWithUrls
-          });
+          }));
           
           if (clipsWithUrls.length > 0) {
             setSelectedClipId(clipsWithUrls[0].id);
@@ -606,21 +656,90 @@ function VidoCutApp() {
     if (clip.type !== 'video') return;
 
     const clipIndex = videoState.clips.findIndex(c => c.id === clip.id);
+    const label = `Video-${clipIndex >= 0 ? clipIndex + 1 : 1}`;
+    // The clip's soundtrack gets a lane of its own, so voiceovers stay on theirs.
+    const track: AudioTrack = { id: newId(), name: `Audio ${label}` };
     const newVoiceover: Voiceover = {
-      id: Math.random().toString(36).substr(2, 9),
+      id: newId(),
       url: clip.url,
       file: clip.file,
       clipId: clip.id,
       relativeStartTime: 0,
       type: 'extracted',
-      text: `Extracted Audio (Clip ${clipIndex >= 0 ? clipIndex + 1 : 1})`
+      text: `Extracted Audio (${label})`,
+      trackId: track.id,
+      // The whole visible part of the clip, not the 4 s placeholder.
+      duration: Math.max(0.2, clip.trimEnd - clip.trimStart),
     };
 
     setVideoState(prev => ({
       ...prev,
+      audioTracks: [...(prev.audioTracks && prev.audioTracks.length > 0 ? prev.audioTracks : [DEFAULT_AUDIO_TRACK]), track],
       clips: prev.clips.map(c => c.id === clip.id ? { ...c, muted: true } : c),
       voiceovers: [...prev.voiceovers, newVoiceover]
     }));
+  };
+
+  // Audio lanes
+  const addAudioTrack = () => {
+    const existing = audioTracks.map(t => t.name);
+    let n = 1;
+    while (existing.includes(`Voice ${n}`)) n++;
+    const track: AudioTrack = { id: newId(), name: `Voice ${n}` };
+    setVideoState(prev => ({
+      ...prev,
+      audioTracks: [...(prev.audioTracks && prev.audioTracks.length > 0 ? prev.audioTracks : [DEFAULT_AUDIO_TRACK]), track]
+    }));
+    setActiveAudioTrackId(track.id);
+  };
+
+  const renameAudioTrack = (id: string) => {
+    const track = audioTracks.find(t => t.id === id);
+    if (!track) return;
+    const name = window.prompt('Track name', track.name)?.trim();
+    if (!name) return;
+    setVideoState(prev => ({
+      ...prev,
+      audioTracks: (prev.audioTracks || [DEFAULT_AUDIO_TRACK]).map(t => t.id === id ? { ...t, name } : t)
+    }));
+  };
+
+  const toggleMuteAudioTrack = (id: string) => {
+    setVideoState(prev => ({
+      ...prev,
+      audioTracks: (prev.audioTracks && prev.audioTracks.length > 0 ? prev.audioTracks : [DEFAULT_AUDIO_TRACK])
+        .map(t => t.id === id ? { ...t, muted: !t.muted } : t)
+    }));
+  };
+
+  /** Deletes a lane and every sound on it. Clips whose extracted soundtrack goes with it get their own sound back. */
+  const removeAudioTrack = (id: string) => {
+    const onTrack = videoState.voiceovers.filter(v => trackIdOf(v) === id);
+    if (onTrack.length > 0) {
+      const name = audioTracks.find(t => t.id === id)?.name || 'this track';
+      if (!window.confirm(`Delete "${name}" and its ${onTrack.length} sound clip${onTrack.length === 1 ? '' : 's'}?`)) return;
+    }
+    setVideoState(prev => {
+      const tracks = prev.audioTracks && prev.audioTracks.length > 0 ? prev.audioTracks : [DEFAULT_AUDIO_TRACK];
+      const firstId = tracks[0].id;
+      const laneOf = (v: Voiceover) => (v.trackId && tracks.some(t => t.id === v.trackId) ? v.trackId : firstId);
+      const removed = prev.voiceovers.filter(v => laneOf(v) === id);
+      const voiceovers = prev.voiceovers.filter(v => laneOf(v) !== id);
+      let remaining = tracks.filter(t => t.id !== id);
+      if (remaining.length === 0) remaining = [{ id: newId(), name: 'Voice 1' }];
+      const restore = new Set(
+        removed
+          .filter(r => r.type === 'extracted' && r.clipId && !voiceovers.some(v => v.type === 'extracted' && v.clipId === r.clipId))
+          .map(r => r.clipId as string)
+      );
+      return {
+        ...prev,
+        audioTracks: remaining,
+        clips: restore.size > 0 ? prev.clips.map(c => restore.has(c.id) ? { ...c, muted: false } : c) : prev.clips,
+        voiceovers
+      };
+    });
+    if (selectedVoiceoverId && onTrack.some(v => v.id === selectedVoiceoverId)) setSelectedVoiceoverId(null);
   };
 
 
@@ -842,7 +961,7 @@ function VidoCutApp() {
       mediaRecorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
         const audioUrl = URL.createObjectURL(audioBlob);
-        addVoiceover(audioUrl, 'recorded');
+        addVoiceover(audioUrl, 'recorded', undefined, audioBlob);
       };
 
       mediaRecorder.start();
@@ -933,6 +1052,9 @@ function VidoCutApp() {
         // 3. Voiceover move (reposition sound/audio clip)
         if (draggingState.kind === 'voiceover-move') {
           const vId = draggingState.id;
+          // Dragging up/down onto another audio lane moves the sound to that lane.
+          const laneEl = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-audio-track-id]');
+          const laneTrackId = laneEl?.getAttribute('data-audio-track-id') || undefined;
           const newGlobalStart = Math.max(0, (draggingState.initialGlobalStart ?? 0) + deltaSeconds);
 
           let accumulated = 0;
@@ -962,7 +1084,9 @@ function VidoCutApp() {
 
           return {
             ...prev,
-            voiceovers: prev.voiceovers.map(v => v.id === vId ? { ...v, clipId: targetClipId, relativeStartTime } : v)
+            voiceovers: prev.voiceovers.map(v => v.id === vId
+              ? { ...v, clipId: targetClipId, relativeStartTime, ...(laneTrackId ? { trackId: laneTrackId } : {}) }
+              : v)
           };
         }
 
@@ -1486,7 +1610,7 @@ function VidoCutApp() {
 
       for (const v of videoState.voiceovers) {
         const vGlobalStart = getVoiceoverGlobalTime(v);
-        if (vGlobalStart === -1 || volumeOf(v.volume) === 0) continue;
+        if (vGlobalStart === -1 || volumeOf(v.volume) === 0 || isTrackMuted(v)) continue;
 
         let offset = 0;
         if (v.clipId && v.type === 'extracted') {
@@ -1576,7 +1700,8 @@ function VidoCutApp() {
       relativeStartTime,
       type,
       text: displayName,
-      duration: 5
+      duration: 5,
+      trackId: activeAudioTrackIdRef.current
     };
 
     // Asynchronously detect audio duration
@@ -1853,11 +1978,11 @@ function VidoCutApp() {
         })
       );
 
-      const newVideoState: VideoState = {
+      const newVideoState: VideoState = normalizeAudioTracks({
         ...stateData,
         clips: reconstructedClips,
         voiceovers: reconstructedVoiceovers
-      };
+      });
 
       setVideoState(newVideoState);
       if (reconstructedClips.length > 0) {
@@ -1918,6 +2043,10 @@ function VidoCutApp() {
 
       const audio = currentMap.get(v.id);
       if (!audio) return;
+      if (isTrackMuted(v)) {
+        if (!audio.paused) audio.pause();
+        return;
+      }
       audio.volume = gainOf(v.volume);
 
       const vDuration = v.duration || 5;
@@ -1943,7 +2072,7 @@ function VidoCutApp() {
         }
       }
     });
-  }, [currentTime, isPlaying, videoState.voiceovers, videoState.clips]);
+  }, [currentTime, isPlaying, videoState.voiceovers, videoState.clips, videoState.audioTracks]);
 
   // Keyboard shortcut listener (Space = Toggle Play/Pause, Escape = Stop)
   useEffect(() => {
@@ -2501,7 +2630,7 @@ function VidoCutApp() {
 
             {/* Timeline Workspace (Multi-Track Grid scrollable vertically, with horizontal scrolling on the tracks pane) */}
             <div className="flex-1 flex overflow-y-auto select-none custom-scrollbar min-h-0">
-              <div className="flex flex-1 min-w-0">
+              <div className="flex flex-1 min-w-0 self-start min-h-full">
                 {/* Left Column: Track Labels and Actions (fixed width) */}
                 <div className="w-32 md:w-48 bg-black/40 border-r border-border flex flex-col select-none shrink-0">
                 {/* Ruler Track spacer */}
@@ -2640,20 +2769,74 @@ function VidoCutApp() {
                   <span>Add Track</span>
                 </button>
 
-                {/* Voiceover Track Label */}
-                <div className="h-12 max-md:h-16 border-b border-white/5 flex items-center px-3 justify-between bg-purple-500/[0.01] shrink-0">
-                  <div className="flex items-center gap-2">
-                    <Mic className="w-3.5 h-3.5 text-purple-500/80" />
-                    <span className="text-xs font-bold text-slate-300">Voiceovers</span>
-                  </div>
-                  <span className="text-[9px] font-mono text-slate-500 bg-white/5 px-1.5 py-0.5 rounded font-mono">AUDIO</span>
-                </div>
+                {/* Audio Track Labels (one per lane). Click = new recordings go here. */}
+                {audioTracks.map(track => {
+                  const isActive = track.id === activeTrackId;
+                  const hasExtracted = videoState.voiceovers.some(v => v.type === 'extracted' && trackIdOf(v) === track.id);
+                  return (
+                    <div
+                      key={track.id}
+                      data-testid="audio-track-label"
+                      className={cn(
+                        "h-12 max-md:h-16 border-b border-white/5 flex items-center px-3 justify-between shrink-0 cursor-pointer transition-colors border-l-2",
+                        isActive ? "bg-purple-500/10 border-l-purple-400" : "bg-purple-500/[0.01] border-l-transparent hover:bg-white/[0.03]"
+                      )}
+                      onClick={() => setActiveAudioTrackId(track.id)}
+                      onDoubleClick={() => renameAudioTrack(track.id)}
+                      title={isActive ? 'New recordings, uploads and AI voices go to this track. Double-click to rename.' : 'Click: record to this track. Double-click: rename.'}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        {hasExtracted
+                          ? <Music className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                          : <Mic className={cn("w-3.5 h-3.5 shrink-0", isActive ? "text-purple-300" : "text-purple-500/80")} />}
+                        <span className={cn("text-xs font-bold truncate", track.muted ? "text-slate-500 line-through" : "text-slate-300")}>{track.name}</span>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          onClick={(e) => { e.stopPropagation(); renameAudioTrack(track.id); }}
+                          className="max-md:hidden p-1 rounded text-slate-500 hover:text-white hover:bg-white/10 transition-colors"
+                          title="Rename track"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); toggleMuteAudioTrack(track.id); }}
+                          className={cn(
+                            "p-1 rounded transition-colors",
+                            track.muted ? "text-red-400 bg-red-500/20 hover:bg-red-500/30" : "text-slate-400 hover:text-white hover:bg-white/10"
+                          )}
+                          title={track.muted ? 'Unmute track' : 'Mute track'}
+                        >
+                          {track.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                        </button>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); removeAudioTrack(track.id); }}
+                          className="p-1 hover:bg-red-500/20 text-slate-400 hover:text-red-400 rounded transition-colors"
+                          title="Delete audio track"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Add Audio Track Action Row */}
+                <button
+                  onClick={addAudioTrack}
+                  className="h-10 border-b border-white/5 flex items-center justify-center gap-2 px-3 text-xs font-semibold text-purple-300/80 hover:text-purple-200 bg-purple-500/5 hover:bg-purple-500/10 transition-colors cursor-pointer shrink-0"
+                  id="add-audio-track-button"
+                  title="Add an empty audio track for voiceover"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Audio Track</span>
+                </button>
               </div>
 
               {/* Right Column: Interactive Timeline Tracks (horizontal scrollable) */}
               <div 
                 ref={timelineRef}
-                className="flex-1 relative overflow-x-auto select-none bg-black/25 custom-scrollbar min-w-0 font-sans"
+                className="flex-1 relative overflow-x-auto overflow-y-hidden select-none bg-black/25 custom-scrollbar min-w-0 font-sans"
                 style={{ direction: 'ltr' }}
               >
                 {/* Timescale Track Width calculated dynamically */}
@@ -2915,9 +3098,18 @@ function VidoCutApp() {
                   {/* Add Track Spacer on Right Column to match Left Column button height */}
                   <div className="h-10 border-b border-white/5 relative bg-white/[0.01]" />
 
-                  {/* Voiceovers Track Lane */}
-                  <div className="h-12 max-md:h-16 border-b border-white/5 relative bg-purple-500/[0.01]">
-                    {videoState.voiceovers.map(v => {
+                  {/* Audio Track Lanes */}
+                  {audioTracks.map(track => (
+                  <div
+                    key={track.id}
+                    data-audio-track-id={track.id}
+                    className={cn(
+                      "h-12 max-md:h-16 border-b border-white/5 relative",
+                      track.id === activeTrackId ? "bg-purple-500/[0.05]" : "bg-purple-500/[0.01]",
+                      track.muted && "opacity-50"
+                    )}
+                  >
+                    {videoState.voiceovers.filter(v => trackIdOf(v) === track.id).map(v => {
                       const vGlobalStart = getVoiceoverGlobalTime(v);
                       if (vGlobalStart === -1) return null;
                       const vDur = v.duration || 4;
@@ -3037,6 +3229,10 @@ function VidoCutApp() {
                       );
                     })}
                   </div>
+                  ))}
+
+                  {/* Add Audio Track Spacer (matches the left column button) */}
+                  <div className="h-10 border-b border-white/5 relative bg-white/[0.01]" />
 
                   {/* Playhead indicator bar */}
                   <div 
@@ -3330,6 +3526,34 @@ function VidoCutApp() {
 
             {activeTab === 'voice' && (
               <div className="space-y-8">
+                {/* Target audio track */}
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-500">Record To Track</h3>
+                  <div className="flex flex-wrap gap-2">
+                    {audioTracks.map(track => (
+                      <button
+                        key={track.id}
+                        onClick={() => setActiveAudioTrackId(track.id)}
+                        className={cn(
+                          "px-3 py-2 max-md:min-h-11 text-xs font-bold rounded-lg border transition-all",
+                          track.id === activeTrackId
+                            ? "bg-purple-500/30 border-purple-400 text-white"
+                            : "bg-white/5 border-white/10 text-slate-400 hover:bg-white/10"
+                        )}
+                      >
+                        {track.name}
+                      </button>
+                    ))}
+                    <button
+                      onClick={addAudioTrack}
+                      className="px-3 py-2 max-md:min-h-11 text-xs font-bold rounded-lg border border-dashed border-purple-400/50 text-purple-300 hover:bg-purple-500/10 flex items-center gap-1"
+                      title="Add an empty audio track"
+                    >
+                      <Plus className="w-3 h-3" /> New Track
+                    </button>
+                  </div>
+                </div>
+
                 {/* Record Button */}
                 <div className="space-y-4">
                   <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-500">Your Voice</h3>
@@ -3412,7 +3636,7 @@ function VidoCutApp() {
                           </div>
                           <div>
                             <div className="text-[10px] font-bold text-accent uppercase mb-1">
-                              {videoState.clips.find(c => c.id === v.clipId)?.type === 'image' ? 'Image' : 'Clip'} Associated
+                              {audioTracks.find(t => t.id === trackIdOf(v))?.name}
                             </div>
                             <div className="text-xs font-mono text-slate-400">{formatTime(getVoiceoverGlobalTime(v))}</div>
                             <div className="text-sm font-medium truncate max-w-[120px]">{v.text || 'Voice Recording'}</div>

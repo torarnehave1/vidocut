@@ -24,6 +24,16 @@ export interface Voiceover {
   duration?: number;
   /** Playback/export volume, 0–1. Missing = 1 (full). */
   volume?: number;
+  /** Audio track (timeline lane) this sound sits on. Missing = first track. */
+  trackId?: string;
+}
+
+/** One audio lane on the timeline. Voiceovers point at it through `trackId`. */
+export interface AudioTrack {
+  id: string;
+  name: string;
+  /** Silences every sound on this lane in preview and export. */
+  muted?: boolean;
 }
 
 export interface VideoClip {
@@ -45,6 +55,8 @@ export interface VideoState {
   clips: VideoClip[];
   subtitles: Subtitle[];
   voiceovers: Voiceover[];
+  /** Audio lanes, top to bottom. Missing/empty = one default lane. */
+  audioTracks?: AudioTrack[];
   watermarkUrl?: string;
   watermarkSize?: number; // percentage of width (0-100)
   watermarkPosition?: WatermarkPosition; // default 'top-right'
