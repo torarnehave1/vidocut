@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, FolderOpen, Loader2, Music, Play, X } from 'lucide-react';
+import { Check, FolderOpen, Loader2, Music, Play, Upload, X } from 'lucide-react';
 import {
   albumItemAsFile,
   listAlbumItems,
   listAlbums,
   thumbnailUrl,
+  uploadToAlbum,
   type AlbumItem,
   type AlbumSummary,
 } from '../lib/albums';
@@ -46,9 +47,12 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
   const [picked, setPicked] = useState<AlbumItem[]>([]);
   const [error, setError] = useState('');
   const [progress, setProgress] = useState<{ done: number; total: number; name: string; mb: number } | null>(null);
+  const [uploading, setUploading] = useState<{ done: number; total: number; name: string; pct: number } | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const cancelled = useRef(false);
+  const uploadRef = useRef<HTMLInputElement | null>(null);
 
-  const busy = progress !== null;
+  const busy = progress !== null || uploading !== null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
@@ -69,7 +73,7 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
     if (!album) return;
     try { localStorage.setItem(LAST_ALBUM, album); } catch { /* first album opens next time */ }
     setError('');
-    setItems(null);
+    if (reloadKey === 0) setItems(null);
     setPicked([]);
     let stale = false;
     listAlbumItems(album)
@@ -80,7 +84,7 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
         setError(`The album "${album}" could not be opened: ${e?.message || e}`);
       });
     return () => { stale = true; };
-  }, [album]);
+  }, [album, reloadKey]);
 
   const shown = useMemo(
     () => (albums || []).filter(a => a.name.toLowerCase().includes(search.trim().toLowerCase())),
@@ -112,6 +116,28 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
     } catch (e: any) {
       setError(`Loading stopped at ${current || 'a file'}: ${e?.message || e}`);
       setProgress(null);
+    }
+  };
+
+  const upload = async (fileList: FileList | null) => {
+    const files = [...(fileList || [])].filter(f => /^(image|video|audio)\//.test(f.type) || /\.(wav|wave|mp3|m4a|aac|ogg|flac)$/i.test(f.name));
+    if (!files.length || !album) return;
+    setError('');
+    let sent = 0;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        setUploading({ done: i, total: files.length, name: f.name, pct: 0 });
+        await uploadToAlbum(f, album, (loaded, total) => setUploading(u => (u ? { ...u, pct: Math.round((loaded / total) * 100) } : u)));
+        sent++;
+      }
+    } catch (e: any) {
+      setError(`The upload stopped${sent ? ` after ${sent} of ${files.length}` : ''}: ${e?.message || e}`);
+    } finally {
+      setUploading(null);
+      // Show the new files (and the new count in the album list).
+      setReloadKey(k => k + 1);
+      listAlbums().then(setAlbums).catch(() => { /* the count stays as it was */ });
     }
   };
 
@@ -155,6 +181,28 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
                 </button>
               ))}
             </div>
+            {album && (
+              <div className="mt-auto pt-3 border-t border-white/10 flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => uploadRef.current?.click()}
+                  className="min-h-10 px-3 rounded-lg border border-white/15 text-sm text-slate-200 hover:border-white/40 flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  {uploading ? `Uploading ${uploading.done + 1} of ${uploading.total} (${uploading.pct}%)` : 'Upload files to this album'}
+                </button>
+                <input
+                  ref={uploadRef}
+                  type="file"
+                  accept="video/*,image/*,audio/*,.wav,.wave,.mp3,.m4a,.aac,.ogg,.flac"
+                  multiple
+                  className="hidden"
+                  onChange={e => { void upload(e.target.files); e.target.value = ''; }}
+                />
+                <p className="text-xs text-slate-500">Photos, videos or audio, up to 95 MB each.</p>
+              </div>
+            )}
           </nav>
 
           <div className="flex-[1_1_420px] min-w-0 p-4 sm:p-5 flex flex-col gap-3">
@@ -213,16 +261,18 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
 
         <div className="px-5 py-4 border-t border-white/10 flex flex-wrap items-center justify-end gap-3">
           <span className="text-sm text-slate-400 mr-auto">
-            {progress
+            {uploading
+              ? `Uploading ${uploading.name} to ${album}: ${uploading.pct}%`
+              : progress
               ? `Downloading ${progress.done + 1} of ${progress.total}: ${progress.name}${progress.mb >= 1 ? ` (${progress.mb.toFixed(0)} MB)` : ''}`
               : 'The files stay in your album. VidoCut works on its own copy.'}
           </span>
-          {busy ? (
+          {progress ? (
             <button type="button" onClick={() => { cancelled.current = true; }} className="min-h-11 px-4 rounded-lg border border-white/15 text-sm hover:border-white/40">
               Stop
             </button>
           ) : (
-            <button type="button" onClick={onClose} className="min-h-11 px-4 rounded-lg border border-white/15 text-sm hover:border-white/40">
+            <button type="button" onClick={onClose} disabled={busy} className="min-h-11 px-4 rounded-lg border border-white/15 text-sm hover:border-white/40 disabled:opacity-50">
               Cancel
             </button>
           )}
@@ -232,8 +282,8 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
             onClick={load}
             className="min-h-11 px-5 rounded-xl bg-accent hover:bg-accent-hover text-white font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
           >
-            {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-            {busy ? 'Loading...' : picked.length ? `Add ${picked.length} to the timeline` : 'Add to the timeline'}
+            {progress && <Loader2 className="w-4 h-4 animate-spin" />}
+            {progress ? 'Loading...' : picked.length ? `Add ${picked.length} to the timeline` : 'Add to the timeline'}
           </button>
         </div>
       </div>

@@ -122,3 +122,40 @@ export async function albumItemAsFile(item: AlbumItem, onBytes?: (bytes: number)
     : MIME_BY_EXT[ext] || blob.type || (item.kind === 'video' ? 'video/mp4' : 'audio/wav');
   return new File([blob], item.name, { type });
 }
+
+/** Cloudflare refuses request bodies over 100 MB; stay under it with room for the form fields. */
+export const MAX_UPLOAD_BYTES = 95 * 1024 * 1024;
+
+/**
+ * Uploads one file into an album through photos-api /upload (the album is made if it does not
+ * exist). XHR instead of fetch so large videos can report upload progress.
+ */
+export function uploadToAlbum(file: File, album: string, onProgress?: (sent: number, total: number) => void): Promise<string> {
+  const token = readStoredToken();
+  if (!token) return Promise.reject(new Error('Log out and log in again to upload to your albums.'));
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return Promise.reject(new Error(`${file.name} is ${Math.round(file.size / 1048576)} MB; albums take files up to 95 MB.`));
+  }
+  if (!/\.[a-z0-9]+$/i.test(file.name)) return Promise.reject(new Error(`${file.name} has no file extension.`));
+  const form = new FormData();
+  form.append('file', file, file.name);
+  form.append('album', album);
+  form.append('displayName', file.name.replace(/\.[^.]+$/, '').slice(0, 80));
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${PHOTOS_BASE}/upload`);
+    xhr.setRequestHeader('X-API-Token', token);
+    xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress?.(e.loaded, e.total); };
+    xhr.onerror = () => reject(new Error('the connection failed'));
+    xhr.onload = () => {
+      let body: any = null;
+      try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(body?.error ? String(body.error) : `HTTP ${xhr.status}`));
+        return;
+      }
+      resolve(String(body?.urls?.[0] || ''));
+    };
+    xhr.send(form);
+  });
+}
