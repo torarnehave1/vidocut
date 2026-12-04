@@ -13,6 +13,7 @@ import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { Login } from './components/Login';
 import { GooglePhotosImport } from './components/GooglePhotosImport';
+import { AlbumImport } from './components/AlbumImport';
 import { readStoredUser, type AuthUser } from './lib/auth';
 import { loadFFmpeg, writeFrame, writeAudioInput, hasAudioStream, deleteFile, buildFfmpegCommand, runEncode, readOutput, encodePassthroughVideoSegment, encodePassthroughImageSegment, concatSegments, encodeOverlayPass, type AudioInput } from './lib/ffmpegExport';
 
@@ -2488,6 +2489,7 @@ function VidoCutApp() {
                       hover:file:bg-accent-hover cursor-pointer"
                   />
                 </label>
+                <AlbumImport onFiles={handleFilesArray} />
                 <GooglePhotosImport onFiles={handleFilesArray} />
               </motion.div>
             )}
@@ -3396,6 +3398,7 @@ function VidoCutApp() {
                         className="hidden"
                       />
                     </label>
+                  <AlbumImport onFiles={handleFilesArray} className="mt-3" />
                   <GooglePhotosImport onFiles={handleFilesArray} className="mt-3" />
                   </div>
 
