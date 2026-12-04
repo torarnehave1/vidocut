@@ -228,7 +228,7 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
                     key={item.key}
                     type="button"
                     aria-pressed={on}
-                    aria-label={item.name}
+                    aria-label={item.label}
                     title={item.name}
                     disabled={busy}
                     onClick={() => toggle(item)}
@@ -237,16 +237,18 @@ const AlbumDialog: React.FC<{ onClose: () => void; onFiles: Props['onFiles'] }> 
                     {item.kind === 'video' ? (
                       <>
                         <video src={`${item.url}#t=0.5`} crossOrigin="anonymous" muted playsInline preload="metadata" className="w-full h-full object-cover pointer-events-none" />
-                        <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[11px] flex items-center gap-1"><Play className="w-3 h-3" /> Video</span>
+                        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[11px] flex items-center gap-1"><Play className="w-3 h-3" /> Video</span>
                       </>
                     ) : item.kind === 'audio' ? (
                       <span className="w-full h-full flex flex-col items-center justify-center gap-2 p-2 text-slate-300">
                         <Music className="w-7 h-7 text-purple-300" />
-                        <span className="text-[11px] break-all line-clamp-2">{item.name}</span>
                       </span>
                     ) : (
                       <img src={thumbnailUrl(item.url)} crossOrigin="anonymous" alt="" loading="lazy" className="w-full h-full object-cover" />
                     )}
+                    <span className="absolute inset-x-0 bottom-0 px-1.5 pt-4 pb-1 bg-gradient-to-t from-black/90 to-transparent text-[11px] leading-tight text-left text-white line-clamp-2 break-all">
+                      {item.label}
+                    </span>
                     {on && (
                       <span className="absolute top-1.5 right-1.5 min-w-6 h-6 px-1 rounded-full bg-accent text-white text-xs font-bold flex items-center justify-center">
                         {picked.length > 1 ? order + 1 : <Check className="w-4 h-4" />}

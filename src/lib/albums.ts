@@ -10,7 +10,8 @@ const PHOTOS_BASE = 'https://photos-api.vegvisr.org';
 
 export type AlbumSummary = { name: string; imageCount?: number; updatedAt?: string | null };
 export type AlbumKind = 'image' | 'video' | 'audio';
-export type AlbumItem = { key: string; url: string; name: string; kind: AlbumKind };
+/** `label` is what the user sees (the upload's display name when it has one); `name` is the file name, with extension. */
+export type AlbumItem = { key: string; url: string; name: string; label: string; kind: AlbumKind };
 
 const VIDEO_RE = /\.(mp4|mov|m4v|webm)(\?|$)/i;
 const AUDIO_RE = /\.(wav|wave|mp3|m4a|aac|ogg|flac)(\?|$)/i;
@@ -56,7 +57,12 @@ export async function listAlbumItems(album: string): Promise<AlbumItem[]> {
       const key = String(i.key);
       const ref = String(i.key || i.url);
       const kind: AlbumKind = VIDEO_RE.test(ref) ? 'video' : AUDIO_RE.test(ref) ? 'audio' : 'image';
-      return { key, url: String(i.url), name: key.split('/').pop() || key, kind };
+      const keyName = key.split('/').pop() || key;
+      // photos-api stores uploads under a timestamp key; the original name lives in displayName/name.
+      const given = String(i.displayName || i.name || '').trim();
+      const ext = keyName.includes('.') ? keyName.split('.').pop()! : '';
+      const name = given ? (ext && !given.toLowerCase().endsWith(`.${ext.toLowerCase()}`) ? `${given}.${ext}` : given) : keyName;
+      return { key, url: String(i.url), name, label: given || keyName, kind };
     });
 }
 
