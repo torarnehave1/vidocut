@@ -595,41 +595,83 @@ function VidoCutApp() {
   };
 
   const handleSplitClip = () => {
-    if (!selectedClip) return;
-    
-    // Find global start time of selected clip
-    const gStart = getClipGlobalStart(selectedClip.id);
-    const gEnd = gStart + (selectedClip.trimEnd - selectedClip.trimStart);
-    
-    // Check if current playhead (currentTime) is within the clip bounds
-    if (currentTime > gStart && currentTime < gEnd) {
-      const localSplitTime = currentTime - gStart + selectedClip.trimStart;
-      
-      const clipIndex = videoState.clips.findIndex(c => c.id === selectedClip.id);
-      if (clipIndex === -1) return;
-      
-      const leftClip: VideoClip = {
-        ...selectedClip,
-        trimEnd: localSplitTime
-      };
-      
-      const rightClip: VideoClip = {
-        ...selectedClip,
-        id: Math.random().toString(36).substr(2, 9),
-        trimStart: localSplitTime
-      };
-      
-      const updatedClips = [...videoState.clips];
-      updatedClips.splice(clipIndex, 1, leftClip, rightClip);
-      
-      setVideoState(prev => ({
-        ...prev,
-        clips: updatedClips
-      }));
-      
-      // Auto select the right clip
-      setSelectedClipId(rightClip.id);
-    }
+    const MIN_CLIP_DUR = 0.05;
+    // Prefer selectedClip when the playhead is inside it; otherwise split whichever clip is under the playhead.
+    const findSplitTarget = (): { clip: VideoClip; gStart: number; gEnd: number } | null => {
+      if (selectedClip) {
+        const gStart = getClipGlobalStart(selectedClip.id);
+        const gEnd = gStart + (selectedClip.trimEnd - selectedClip.trimStart);
+        if (currentTime > gStart + MIN_CLIP_DUR && currentTime < gEnd - MIN_CLIP_DUR) {
+          return { clip: selectedClip, gStart, gEnd };
+        }
+      }
+      const atPlayhead = getClipAtTime(currentTime);
+      if (atPlayhead) {
+        const gStart = getClipGlobalStart(atPlayhead.clip.id);
+        const gEnd = gStart + (atPlayhead.clip.trimEnd - atPlayhead.clip.trimStart);
+        if (currentTime > gStart + MIN_CLIP_DUR && currentTime < gEnd - MIN_CLIP_DUR) {
+          return { clip: atPlayhead.clip, gStart, gEnd };
+        }
+      }
+      return null;
+    };
+
+    const target = findSplitTarget();
+    if (!target) return;
+
+    const { clip: targetClip, gStart } = target;
+    const localSplitTime = currentTime - gStart + targetClip.trimStart;
+
+    const clipIndex = videoState.clips.findIndex(c => c.id === targetClip.id);
+    if (clipIndex === -1) return;
+
+    const leftClip: VideoClip = {
+      ...targetClip,
+      trimEnd: localSplitTime
+    };
+
+    const rightClip: VideoClip = {
+      ...targetClip,
+      id: Math.random().toString(36).substr(2, 9),
+      trimStart: localSplitTime
+    };
+
+    const updatedClips = [...videoState.clips];
+    updatedClips.splice(clipIndex, 1, leftClip, rightClip);
+
+    setVideoState(prev => ({
+      ...prev,
+      clips: updatedClips
+    }));
+
+    // Auto select the right clip
+    setSelectedClipId(rightClip.id);
+  };
+
+  const updateClipTrim = (clipId: string, patch: { trimStart?: number; trimEnd?: number }) => {
+    setVideoState(prev => ({
+      ...prev,
+      clips: prev.clips.map(c => {
+        if (c.id !== clipId) return c;
+        const MIN_DUR = 0.2;
+        let nextStart = c.trimStart;
+        let nextEnd = c.trimEnd;
+
+        if (patch.trimStart !== undefined && isFinite(patch.trimStart)) {
+          nextStart = Math.max(0, Math.min(patch.trimStart, nextEnd - MIN_DUR));
+        }
+        if (patch.trimEnd !== undefined && isFinite(patch.trimEnd)) {
+          const maxDur = c.type === 'image' ? Math.max(120, patch.trimEnd) : (c.duration || patch.trimEnd);
+          nextEnd = Math.max(nextStart + MIN_DUR, Math.min(patch.trimEnd, maxDur));
+        }
+        return {
+          ...c,
+          trimStart: nextStart,
+          trimEnd: nextEnd,
+          duration: c.type === 'image' ? Math.max(c.duration, nextEnd) : c.duration,
+        };
+      }),
+    }));
   };
 
   const setClipVolume = (clipId: string, volume: number) => {
@@ -750,11 +792,33 @@ function VidoCutApp() {
 
     if (videoRef.current) {
       const duration = videoRef.current.duration;
-      if (isFinite(duration)) {
-        setVideoState(prev => ({
-          ...prev,
-          clips: prev.clips.map(c => c.id === id ? { ...c, duration, trimEnd: duration } : c),
-        }));
+      if (isFinite(duration) && duration > 0) {
+        setVideoState(prev => {
+          let changed = false;
+          const nextClips = prev.clips.map(c => {
+            if (c.id !== id) return c;
+            // Preserve existing trimEnd! Only initialize/extend trimEnd to full
+            // duration when trimEnd wasn't set or the clip was still untrimmed
+            // and its real duration changed (e.g. from the 5s upload fallback).
+            const hasValidTrimEnd = isFinite(c.trimEnd) && c.trimEnd > 0;
+            const wasUntrimmedEnd = !hasValidTrimEnd || (isFinite(c.duration) && Math.abs(c.trimEnd - c.duration) < 0.01);
+            const durationChanged = !isFinite(c.duration) || Math.abs(c.duration - duration) >= 0.01;
+            const nextTrimEnd = (!hasValidTrimEnd || (wasUntrimmedEnd && durationChanged))
+              ? duration
+              : Math.min(c.trimEnd, duration);
+            const nextTrimStart = Math.max(0, Math.min(isFinite(c.trimStart) ? c.trimStart : 0, Math.max(0, nextTrimEnd - 0.05)));
+            if (
+              Math.abs((c.duration || 0) - duration) < 0.001 &&
+              Math.abs((c.trimEnd || 0) - nextTrimEnd) < 0.001 &&
+              Math.abs((c.trimStart || 0) - nextTrimStart) < 0.001
+            ) {
+              return c;
+            }
+            changed = true;
+            return { ...c, duration, trimStart: nextTrimStart, trimEnd: nextTrimEnd };
+          });
+          return changed ? { ...prev, clips: nextClips } : prev;
+        });
       }
 
       // The <video> element is keyed by clip id, so advancing to the next clip
@@ -766,12 +830,17 @@ function VidoCutApp() {
         }
         videoRef.current.play().catch(() => {});
       } else {
-        // Scrubbing into a different clip remounts the element; a seek made
-        // before it loaded is lost, so apply the playhead position now.
+        // Scrubbing or switching into a different clip remounts the element; a seek
+        // made before metadata loaded is lost, so apply the target position now.
         const info = getClipAtTime(currentTime);
-        if (info && info.clip.id === id && isFinite(info.localTime) &&
-            Math.abs(videoRef.current.currentTime - info.localTime) > 0.05) {
-          videoRef.current.currentTime = info.localTime;
+        if (info && info.clip.id === id && isFinite(info.localTime)) {
+          if (Math.abs(videoRef.current.currentTime - info.localTime) > 0.05) {
+            videoRef.current.currentTime = info.localTime;
+          }
+        } else if (clip && isFinite(clip.trimStart)) {
+          if (Math.abs(videoRef.current.currentTime - clip.trimStart) > 0.05) {
+            videoRef.current.currentTime = clip.trimStart;
+          }
         }
       }
     }
@@ -818,6 +887,10 @@ function VidoCutApp() {
 
       setIsPlaying(true);
       if (videoRef.current && selectedClip?.type === 'video') {
+        const curLocal = videoRef.current.currentTime;
+        if (isFinite(selectedClip.trimStart) && (curLocal < selectedClip.trimStart - 0.05 || curLocal >= selectedClip.trimEnd - 0.05)) {
+          videoRef.current.currentTime = selectedClip.trimStart;
+        }
         const playPromise = videoRef.current.play();
         if (playPromise !== undefined) {
           playPromise.catch(error => {
@@ -895,18 +968,30 @@ function VidoCutApp() {
   const handleTimeUpdate = () => {
     if (videoRef.current && selectedClip) {
       const localTime = videoRef.current.currentTime;
-      const globalTime = getGlobalTime(selectedClip.id, localTime);
-      setCurrentTime(globalTime);
 
-      // Trimmed clip: advance before the underlying file ends.
-      if (localTime >= selectedClip.trimEnd) {
-        advancePastClip(selectedClip);
+      // During playback, keep within [trimStart, trimEnd] and advance at trimEnd.
+      // Never advance clips while paused (e.g. when seeking to trimEnd while dragging trim handles).
+      if (isPlaying) {
+        if (localTime < selectedClip.trimStart - 0.1) {
+          videoRef.current.currentTime = selectedClip.trimStart;
+          setCurrentTime(getGlobalTime(selectedClip.id, selectedClip.trimStart));
+          return;
+        }
+        const globalTime = getGlobalTime(selectedClip.id, localTime);
+        setCurrentTime(globalTime);
+        if (localTime >= selectedClip.trimEnd) {
+          advancePastClip(selectedClip);
+        }
+        return;
       }
+
+      const clampedLocal = Math.max(selectedClip.trimStart, Math.min(localTime, selectedClip.trimEnd));
+      setCurrentTime(getGlobalTime(selectedClip.id, clampedLocal));
     }
   };
 
   const handleVideoEnded = () => {
-    if (selectedClip) {
+    if (isPlaying && selectedClip) {
       advancePastClip(selectedClip);
     }
   };
@@ -988,6 +1073,23 @@ function VidoCutApp() {
       const deltaPixels = e.clientX - draggingState.initialClientX;
       const deltaSeconds = deltaPixels / zoom;
 
+      if (draggingState.kind === 'clip-trim-start') {
+        const initialStart = draggingState.initialTrimStart ?? 0;
+        const initialEnd = draggingState.initialTrimEnd ?? (draggingState.initialDuration ?? 10);
+        const newTrimStart = Math.max(0, Math.min(initialStart + deltaSeconds, initialEnd - 0.2));
+        if (videoRef.current && isFinite(newTrimStart)) {
+          videoRef.current.currentTime = newTrimStart;
+        }
+      } else if (draggingState.kind === 'clip-trim-end') {
+        const initialStart = draggingState.initialTrimStart ?? 0;
+        const initialEnd = draggingState.initialTrimEnd ?? (draggingState.initialDuration ?? 10);
+        const maxDur = draggingState.initialDuration ?? 120;
+        const newTrimEnd = Math.max(initialStart + 0.2, Math.min(initialEnd + deltaSeconds, maxDur));
+        if (videoRef.current && isFinite(newTrimEnd)) {
+          videoRef.current.currentTime = newTrimEnd;
+        }
+      }
+
       setVideoState(prev => {
         // 1. Clip trim start / end
         if (draggingState.kind === 'clip-trim-start' || draggingState.kind === 'clip-trim-end') {
@@ -1002,18 +1104,12 @@ function VidoCutApp() {
             const initialEnd = draggingState.initialTrimEnd ?? clip.duration;
             const newTrimStart = Math.max(0, Math.min(initialStart + deltaSeconds, initialEnd - 0.2));
             newClips[clipIndex] = { ...clip, trimStart: newTrimStart };
-            if (videoRef.current && isFinite(newTrimStart)) {
-              videoRef.current.currentTime = newTrimStart;
-            }
           } else {
             const initialStart = draggingState.initialTrimStart ?? 0;
             const initialEnd = draggingState.initialTrimEnd ?? clip.duration;
             const maxDur = clip.type === 'image' ? 120 : (clip.duration || 10);
             const newTrimEnd = Math.max(initialStart + 0.2, Math.min(initialEnd + deltaSeconds, maxDur));
             newClips[clipIndex] = { ...clip, trimEnd: newTrimEnd };
-            if (videoRef.current && isFinite(newTrimEnd)) {
-              videoRef.current.currentTime = newTrimEnd;
-            }
           }
           return { ...prev, clips: newClips };
         }
@@ -3011,7 +3107,7 @@ function VidoCutApp() {
                       >
                         <div
                           className={cn(
-                            "absolute top-1.5 bottom-1.5 rounded-xl border flex items-center justify-between group cursor-grab active:cursor-grabbing touch-none transition-all overflow-hidden",
+                            "absolute top-1.5 bottom-1.5 rounded-xl border flex items-center justify-between group cursor-grab active:cursor-grabbing touch-none transition-colors overflow-hidden",
                             isSelected 
                               ? "bg-accent/20 border-accent shadow-[0_0_15px_rgba(59,130,246,0.3)] z-10" 
                               : "bg-white/5 border-white/10 hover:bg-white/10"
@@ -3047,7 +3143,8 @@ function VidoCutApp() {
                                 id: clip.id,
                                 initialClientX: e.clientX,
                                 initialTrimStart: clip.trimStart,
-                                initialTrimEnd: clip.trimEnd
+                                initialTrimEnd: clip.trimEnd,
+                                initialDuration: clip.type === 'image' ? 120 : (clip.duration || 10)
                               });
                             }}
                           >
@@ -3086,7 +3183,8 @@ function VidoCutApp() {
                                 id: clip.id,
                                 initialClientX: e.clientX,
                                 initialTrimStart: clip.trimStart,
-                                initialTrimEnd: clip.trimEnd
+                                initialTrimEnd: clip.trimEnd,
+                                initialDuration: clip.type === 'image' ? 120 : (clip.duration || 10)
                               });
                             }}
                           >
@@ -3409,18 +3507,22 @@ function VidoCutApp() {
                       <div className="flex items-center gap-4">
                         <input 
                           type="number" 
-                          value={selectedClip.trimStart.toFixed(2)}
-                          onChange={(e) => setVideoState(prev => ({ 
-                            ...prev, 
-                            clips: prev.clips.map(c => c.id === selectedClip.id ? { ...c, trimStart: Math.max(0, parseFloat(e.target.value)) } : c)
-                          }))}
+                          step="0.1"
+                          min="0"
+                          value={Number(selectedClip.trimStart.toFixed(2))}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            if (isFinite(val)) updateClipTrim(selectedClip.id, { trimStart: val });
+                          }}
                           className="flex-1 bg-white/5 border border-border rounded-lg px-3 py-2 text-sm font-mono"
                         />
                         <button 
-                          onClick={() => setVideoState(prev => ({ 
-                            ...prev, 
-                            clips: prev.clips.map(c => c.id === selectedClip.id ? { ...c, trimStart: currentTime } : c)
-                          }))}
+                          onClick={() => {
+                            const gStart = getClipGlobalStart(selectedClip.id);
+                            const localTime = selectedClip.trimStart + (currentTime - gStart);
+                            updateClipTrim(selectedClip.id, { trimStart: localTime });
+                          }}
+                          title="Set start time to current playhead position"
                           className="p-2 bg-accent/10 text-accent rounded-lg hover:bg-accent/20"
                         >
                           <Save className="w-4 h-4" />
@@ -3434,22 +3536,22 @@ function VidoCutApp() {
                       <div className="flex items-center gap-4">
                         <input 
                           type="number" 
-                          value={selectedClip.trimEnd.toFixed(2)}
-                          onChange={(e) => setVideoState(prev => ({ 
-                            ...prev, 
-                            clips: prev.clips.map(c => c.id === selectedClip.id ? { 
-                              ...c, 
-                              trimEnd: parseFloat(e.target.value),
-                              duration: c.type === 'image' ? Math.max(c.duration, parseFloat(e.target.value)) : c.duration
-                            } : c)
-                          }))}
+                          step="0.1"
+                          min="0.2"
+                          value={Number(selectedClip.trimEnd.toFixed(2))}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            if (isFinite(val)) updateClipTrim(selectedClip.id, { trimEnd: val });
+                          }}
                           className="flex-1 bg-white/5 border border-border rounded-lg px-3 py-2 text-sm font-mono"
                         />
                         <button 
-                          onClick={() => setVideoState(prev => ({ 
-                            ...prev, 
-                            clips: prev.clips.map(c => c.id === selectedClip.id ? { ...c, trimEnd: currentTime } : c)
-                          }))}
+                          onClick={() => {
+                            const gStart = getClipGlobalStart(selectedClip.id);
+                            const localTime = selectedClip.trimStart + (currentTime - gStart);
+                            updateClipTrim(selectedClip.id, { trimEnd: localTime });
+                          }}
+                          title="Set end time to current playhead position"
                           className="p-2 bg-accent/10 text-accent rounded-lg hover:bg-accent/20"
                         >
                           <Save className="w-4 h-4" />
