@@ -3,7 +3,7 @@ import {
   Play, Pause, Square, RotateCcw, SkipBack, Scissors, Mic, Type, Download,
   Trash2, Plus, Volume2, VolumeX, Music, Wand2, Upload, ChevronRight,
   ChevronLeft, X, Save, Image as ImageIcon, GripVertical, ZoomIn, ZoomOut, Maximize2,
-  Copy, AlignLeft, AlignCenter, AlignRight, Sliders, Sparkles, FolderDown, FolderUp, FolderOpen, MoreHorizontal, Pencil
+  Copy, AlignLeft, AlignCenter, AlignRight, Sliders, Sparkles, FolderDown, FolderUp, FolderOpen, FilePlus, MoreHorizontal, Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'framer-motion';
 import { get, set } from 'idb-keyval';
@@ -444,6 +444,7 @@ function VidoCutApp() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const projectFileInputRef = useRef<HTMLInputElement>(null);
   const [isSavingProject, setIsSavingProject] = useState(false);
+  const [showNewProjectPrompt, setShowNewProjectPrompt] = useState(false);
   const [projectMessage, setProjectMessage] = useState<string | null>(null);
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -2000,12 +2001,36 @@ function VidoCutApp() {
 
       setProjectMessage('Project file saved!');
       setTimeout(() => setProjectMessage(null), 3000);
+      return true;
     } catch (err) {
       console.error('Failed to save project file:', err);
       setProjectMessage('Error saving project');
       setTimeout(() => setProjectMessage(null), 3000);
+      return false;
     } finally {
       setIsSavingProject(false);
+    }
+  };
+
+  const hasExistingProject =
+    videoState.clips.length > 0 ||
+    videoState.voiceovers.length > 0 ||
+    videoState.texts.length > 0 ||
+    Boolean(videoState.logo);
+
+  const handleNewProject = () => {
+    if (hasExistingProject) {
+      setShowNewProjectPrompt(true);
+      return;
+    }
+    window.location.reload();
+  };
+
+  const handleSaveAndNew = async () => {
+    const ok = await handleSaveProjectFile();
+    if (ok) {
+      setShowNewProjectPrompt(false);
+      setTimeout(() => window.location.reload(), 300);
     }
   };
 
@@ -2251,6 +2276,16 @@ function VidoCutApp() {
 
           {/* Project File Actions */}
           <button
+            onClick={handleNewProject}
+            disabled={isSavingProject}
+            className="hidden md:flex px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-full text-xs font-semibold text-slate-300 hover:text-white items-center gap-1.5 transition-all disabled:opacity-50"
+            title="Start a new project"
+          >
+            <FilePlus className="w-3.5 h-3.5 text-emerald-400" />
+            <span>New</span>
+          </button>
+
+          <button
             onClick={() => projectFileInputRef.current?.click()}
             className="hidden md:flex px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-full text-xs font-semibold text-slate-300 hover:text-white items-center gap-1.5 transition-all"
             title="Open a saved .vidocut project file"
@@ -2306,6 +2341,13 @@ function VidoCutApp() {
                 <div className="fixed inset-0 z-40" onClick={() => setMobileMenuOpen(false)} />
                 <div className="absolute right-3 top-14 z-50 w-56 rounded-2xl border border-border bg-bg shadow-2xl p-1.5 flex flex-col">
                   <button
+                    onClick={() => { setMobileMenuOpen(false); handleNewProject(); }}
+                    disabled={isSavingProject}
+                    className="h-12 px-3 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                  >
+                    <FilePlus className="w-4 h-4 text-emerald-400" /> New
+                  </button>
+                  <button
                     onClick={() => { setMobileMenuOpen(false); projectFileInputRef.current?.click(); }}
                     className="h-12 px-3 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-200 hover:bg-white/10"
                   >
@@ -2338,6 +2380,43 @@ function VidoCutApp() {
           />
         </div>
       </header>
+
+      {showNewProjectPrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#141418] p-6 shadow-2xl space-y-4">
+            <h2 id="new-project-title" className="text-base font-semibold text-white">Save existing project?</h2>
+            <p className="text-sm text-slate-300">
+              You have an active project open. Would you like to save it as a <code>.vidocut</code> file before starting a new project?
+            </p>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewProjectPrompt(false)}
+                disabled={isSavingProject}
+                className="px-4 py-2 rounded-full border border-white/10 text-xs font-semibold text-slate-300 hover:bg-white/10 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => { setShowNewProjectPrompt(false); window.location.reload(); }}
+                disabled={isSavingProject}
+                className="px-4 py-2 rounded-full border border-red-500/30 text-xs font-semibold text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+              >
+                Don&apos;t Save
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveAndNew()}
+                disabled={isSavingProject}
+                className="px-4 py-2 rounded-full bg-accent hover:bg-accent-hover text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {isSavingProject ? 'Saving...' : 'Save & New'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {(isExporting || exportStatus) && exportStatus && (
         <div className="px-3 md:px-6 py-1.5 text-[11px] font-mono text-slate-300 bg-black/40 border-b border-border flex items-center gap-2" role="status">
