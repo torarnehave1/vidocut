@@ -2013,10 +2013,10 @@ function VidoCutApp() {
   };
 
   const hasExistingProject =
-    videoState.clips.length > 0 ||
-    videoState.voiceovers.length > 0 ||
-    videoState.texts.length > 0 ||
-    Boolean(videoState.logo);
+    (videoState.clips?.length ?? 0) > 0 ||
+    (videoState.voiceovers?.length ?? 0) > 0 ||
+    (videoState.subtitles?.length ?? 0) > 0 ||
+    Boolean(videoState.watermarkUrl);
 
   const handleNewProject = () => {
     if (hasExistingProject) {
