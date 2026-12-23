@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'framer-motion';
 import { get, set } from 'idb-keyval';
-import { generateAIVoice } from './services/gemini';
+import { generateAIVoice, formatAIVoiceError, type AIVoiceErrorInfo } from './services/gemini';
 import { Subtitle, Voiceover, VideoState, VideoClip, AudioTrack } from './types';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -422,7 +422,15 @@ function VidoCutApp() {
   const [aiVoice, setAiVoice] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Kore');
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiVoiceStatus, setAiVoiceStatus] = useState<string | null>(null);
-  const [aiVoiceError, setAiVoiceError] = useState<string | null>(null);
+  const [aiVoiceError, setAiVoiceError] = useState<AIVoiceErrorInfo | null>(null);
+  const [aiVoiceErrorCopied, setAiVoiceErrorCopied] = useState(false);
+  const aiVoiceErrorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (aiVoiceError) {
+      aiVoiceErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [aiVoiceError]);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   // One-line description of what the running export is doing (visible on phones, where there is no console).
@@ -1361,7 +1369,8 @@ function VidoCutApp() {
       setAiText('');
     } catch (err) {
       console.error("AI Voice error:", err);
-      setAiVoiceError(err instanceof Error ? err.message : 'Failed to generate AI voice.');
+      setAiVoiceError(formatAIVoiceError(err));
+      setAiVoiceErrorCopied(false);
     } finally {
       setIsGeneratingAi(false);
       setAiVoiceStatus(null);
@@ -3836,12 +3845,67 @@ function VidoCutApp() {
                     {isGeneratingAi ? (aiVoiceStatus || 'Generating AI Voice...') : 'Generate AI Voice'}
                   </button>
                   {aiVoiceError && (
-                    <p
+                    <div
+                      ref={aiVoiceErrorRef}
                       role="alert"
-                      className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 break-words"
+                      data-testid="ai-voice-error"
+                      className="text-xs text-red-200 bg-red-950/60 border border-red-500/40 rounded-xl p-3 space-y-2 break-words"
                     >
-                      {aiVoiceError}
-                    </p>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="font-bold text-red-300 leading-snug">
+                          {aiVoiceError.title}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setAiVoiceError(null)}
+                          title="Dismiss error"
+                          aria-label="Dismiss AI voice error"
+                          className="p-0.5 text-red-300/80 hover:text-white rounded shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-red-100/90 whitespace-pre-wrap">
+                        {aiVoiceError.detail}
+                      </p>
+                      {aiVoiceError.attempts && aiVoiceError.attempts.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {aiVoiceError.attempts.map((a, idx) => (
+                            <span
+                              key={`${a.model || 'model'}-${idx}`}
+                              className="inline-flex items-center px-2 py-0.5 rounded-md bg-red-500/15 border border-red-400/30 font-mono text-[10px] text-red-200"
+                            >
+                              {a.model || 'model'}{a.status ? ` · HTTP ${a.status}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {aiVoiceError.actionUrl && (
+                          <a
+                            href={aiVoiceError.actionUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-[11px] font-semibold text-red-100 underline underline-offset-2"
+                          >
+                            Open {(() => { try { return new URL(aiVoiceError.actionUrl).host + new URL(aiVoiceError.actionUrl).pathname; } catch { return aiVoiceError.actionUrl; } })()}
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(aiVoiceError.raw).then(() => {
+                              setAiVoiceErrorCopied(true);
+                              setTimeout(() => setAiVoiceErrorCopied(false), 1800);
+                            }).catch(() => {});
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-semibold text-slate-200 ml-auto"
+                        >
+                          <Copy className="w-3 h-3" />
+                          {aiVoiceErrorCopied ? 'Copied' : 'Copy error'}
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
 

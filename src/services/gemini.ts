@@ -6,6 +6,130 @@ const CHUNK_GAP_SECONDS = 0.25;
 
 export type AIVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
 
+export type AIVoiceAttemptError = {
+  model?: string;
+  api?: string;
+  status?: number;
+  error?: string;
+};
+
+export type AIVoiceErrorInfo = {
+  title: string;
+  detail: string;
+  httpStatus?: number;
+  upstreamStatus?: number;
+  actionUrl?: string;
+  attempts?: AIVoiceAttemptError[];
+  raw: string;
+};
+
+export class AIVoiceError extends Error {
+  readonly info: AIVoiceErrorInfo;
+
+  constructor(info: AIVoiceErrorInfo) {
+    super(info.detail ? `${info.title}: ${info.detail}` : info.title);
+    this.name = 'AIVoiceError';
+    this.info = info;
+  }
+}
+
+export function extractActionUrl(text: string): string | undefined {
+  const match = text.match(/https?:\/\/[^\s)>"',;]+/i);
+  if (!match) return undefined;
+  return match[0].replace(/[.,;:]+$/, '');
+}
+
+export function formatAIVoiceError(err: unknown): AIVoiceErrorInfo {
+  if (err instanceof AIVoiceError) return err.info;
+  if (err instanceof Error) {
+    const raw = err.message || 'Unknown error';
+    const isNetwork = err.name === 'TypeError' && /fetch|network/i.test(raw);
+    return {
+      title: isNetwork ? 'Could not reach AI Voice service (gemini.vegvisr.org)' : 'AI Voice generation failed',
+      detail: raw,
+      actionUrl: extractActionUrl(raw),
+      raw,
+    };
+  }
+  const raw = String(err || 'Unknown error');
+  return {
+    title: 'AI Voice generation failed',
+    detail: raw,
+    actionUrl: extractActionUrl(raw),
+    raw,
+  };
+}
+
+function buildServerError(httpStatus: number, body: unknown, fallbackText: string): AIVoiceError {
+  const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+  const serverError = typeof obj?.error === 'string' && obj.error.trim() ? obj.error.trim() : '';
+  const attempts: AIVoiceAttemptError[] = Array.isArray(obj?.attempts)
+    ? obj.attempts
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .map((a) => ({
+          model: typeof a.model === 'string' ? a.model : undefined,
+          api: typeof a.api === 'string' ? a.api : undefined,
+          status: typeof a.status === 'number' ? a.status : undefined,
+          error: typeof a.error === 'string' ? a.error.trim() : undefined,
+        }))
+    : [];
+
+  const attemptMessages = attempts
+    .map((a) => a.error || (a.status ? `HTTP ${a.status}` : ''))
+    .filter(Boolean);
+  const uniqueMessages = [...new Set(attemptMessages)];
+  const upstreamStatus = attempts.find((a) => typeof a.status === 'number')?.status;
+
+  let detail = '';
+  if (uniqueMessages.length === 1) {
+    detail = uniqueMessages[0];
+  } else if (uniqueMessages.length > 1) {
+    detail = attempts
+      .map((a) => `${a.model || 'model'}${a.status ? ` (HTTP ${a.status})` : ''}: ${a.error || 'failed'}`)
+      .join(' | ');
+  } else if (serverError) {
+    detail = serverError;
+  } else if (fallbackText.trim()) {
+    detail = fallbackText.trim().slice(0, 400);
+  } else {
+    detail = `HTTP ${httpStatus}`;
+  }
+
+  const combined = `${serverError} ${detail}`.toLowerCase();
+  let title = `AI Voice service error (HTTP ${httpStatus})`;
+
+  if (httpStatus === 401) {
+    title = `Authentication required (HTTP 401)`;
+    detail = `${detail} — Log out and log in again to refresh your Vegvisr session.`;
+  } else if (upstreamStatus === 429 || /spending cap|quota|rate limit|resource_exhausted/.test(combined)) {
+    title = `Gemini API quota / spending cap reached (HTTP ${upstreamStatus || httpStatus})`;
+  } else if (upstreamStatus === 401 || upstreamStatus === 403 || /api key|permission|unauthenticated/.test(combined)) {
+    title = `Gemini API key or permission error (HTTP ${upstreamStatus || httpStatus})`;
+  } else if (httpStatus === 400) {
+    title = `Invalid AI Voice request (HTTP 400)`;
+  } else if (httpStatus >= 500 && upstreamStatus) {
+    title = `Upstream Gemini TTS failed (HTTP ${upstreamStatus})`;
+  }
+
+  const rawLines = [
+    `${title}`,
+    `Server response: HTTP ${httpStatus}${serverError ? ` — ${serverError}` : ''}`,
+    ...attempts.map(
+      (a) => `- ${a.model || 'unknown-model'}${a.status ? ` [HTTP ${a.status}]` : ''}: ${a.error || 'failed'}`
+    ),
+  ];
+
+  return new AIVoiceError({
+    title,
+    detail,
+    httpStatus,
+    upstreamStatus,
+    actionUrl: extractActionUrl(detail) || extractActionUrl(serverError),
+    attempts: attempts.length > 0 ? attempts : undefined,
+    raw: rawLines.join('\n'),
+  });
+}
+
 export type GeneratedAIVoice = {
   file: File;
   url: string;
@@ -259,27 +383,15 @@ async function requestSpeechChunk(
   });
 
   if (!res.ok) {
-    let message = `AI Voice request failed (HTTP ${res.status})`;
+    let parsedBody: unknown = null;
+    let fallbackText = '';
     try {
-      const body = await res.json();
-      if (typeof body?.error === 'string' && body.error) {
-        message = body.error;
-      }
-      if (Array.isArray(body?.attempts) && body.attempts.length > 0) {
-        const detail = body.attempts
-          .map((a: { model?: string; status?: number; error?: string }) =>
-            `${a.model || 'model'}: ${a.error || (a.status ? `HTTP ${a.status}` : 'failed')}`
-          )
-          .join('; ');
-        message = `${message} (${detail})`;
-      }
+      fallbackText = await res.text();
+      parsedBody = JSON.parse(fallbackText);
     } catch {
       /* response body was not JSON */
     }
-    if (res.status === 401) {
-      throw new Error('Session expired or unauthorized. Log out and log in again to generate AI voice.');
-    }
-    throw new Error(message);
+    throw buildServerError(res.status, parsedBody, fallbackText);
   }
 
   const arrayBuffer = await res.arrayBuffer();
@@ -301,7 +413,12 @@ export async function generateAIVoice(
 ): Promise<GeneratedAIVoice> {
   const token = readStoredToken();
   if (!token) {
-    throw new Error('Log out and log in again to generate AI voice.');
+    throw new AIVoiceError({
+      title: 'Vegvisr session token missing',
+      detail: 'No X-API-Token found in your browser session. Log out and log in again to generate AI voice.',
+      httpStatus: 401,
+      raw: 'Missing X-API-Token in localStorage.user',
+    });
   }
 
   const chunks = splitTextIntoChunks(text);
