@@ -421,6 +421,8 @@ function VidoCutApp() {
   const [aiText, setAiText] = useState('');
   const [aiVoice, setAiVoice] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Kore');
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
+  const [aiVoiceStatus, setAiVoiceStatus] = useState<string | null>(null);
+  const [aiVoiceError, setAiVoiceError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   // One-line description of what the running export is doing (visible on phones, where there is no console).
@@ -1331,16 +1333,38 @@ function VidoCutApp() {
 
   // Voiceover: AI
   const handleGenerateAIVoice = async () => {
-    if (!aiText.trim()) return;
+    const script = aiText.trim();
+    if (!script) return;
     setIsGeneratingAi(true);
+    setAiVoiceError(null);
+    setAiVoiceStatus('Generating AI voice...');
     try {
-      const audioUrl = await generateAIVoice(aiText, aiVoice);
-      addVoiceover(audioUrl, 'ai', aiText);
+      const { url, file, duration } = await generateAIVoice(script, aiVoice, setAiVoiceStatus);
+      addVoiceover(url, 'ai', script, file, duration);
+      if (videoState.clips.length === 0) {
+        const placeholderDuration = duration && isFinite(duration) && duration > 0 ? duration : 5;
+        const placeholderId = Math.random().toString(36).substr(2, 9);
+        setVideoState(prev => prev.clips.length > 0 ? prev : {
+          ...prev,
+          clips: [{
+            id: placeholderId,
+            url: '',
+            file: undefined,
+            duration: placeholderDuration,
+            trimStart: 0,
+            trimEnd: placeholderDuration,
+            type: 'image'
+          }]
+        });
+        setSelectedClipId(placeholderId);
+      }
       setAiText('');
     } catch (err) {
       console.error("AI Voice error:", err);
+      setAiVoiceError(err instanceof Error ? err.message : 'Failed to generate AI voice.');
     } finally {
       setIsGeneratingAi(false);
+      setAiVoiceStatus(null);
     }
   };
 
@@ -1773,7 +1797,7 @@ function VidoCutApp() {
     }
   };
 
-  const addVoiceover = (url: string, type: 'recorded' | 'ai' | 'extracted', text?: string, file?: File | Blob) => {
+  const addVoiceover = (url: string, type: 'recorded' | 'ai' | 'extracted', text?: string, file?: File | Blob, initialDuration?: number) => {
     const clipInfo = getClipAtTime(currentTime);
     
     // Calculate relative start time (time within the current clip's duration)
@@ -1798,7 +1822,7 @@ function VidoCutApp() {
       relativeStartTime,
       type,
       text: displayName,
-      duration: 5,
+      duration: initialDuration && isFinite(initialDuration) && initialDuration > 0 ? initialDuration : 5,
       trackId: activeAudioTrackIdRef.current
     };
 
@@ -3792,7 +3816,10 @@ function VidoCutApp() {
                   </div>
                   <textarea 
                     value={aiText}
-                    onChange={(e) => setAiText(e.target.value)}
+                    onChange={(e) => {
+                      setAiText(e.target.value);
+                      if (aiVoiceError) setAiVoiceError(null);
+                    }}
                     placeholder="Enter text for AI voiceover..."
                     className="w-full bg-white/5 border border-border rounded-xl p-4 text-sm min-h-[100px] focus:ring-1 ring-accent outline-none"
                   />
@@ -3806,8 +3833,16 @@ function VidoCutApp() {
                     ) : (
                       <Wand2 className="w-5 h-5" />
                     )}
-                    Generate AI Voice
+                    {isGeneratingAi ? (aiVoiceStatus || 'Generating AI Voice...') : 'Generate AI Voice'}
                   </button>
+                  {aiVoiceError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 break-words"
+                    >
+                      {aiVoiceError}
+                    </p>
+                  )}
                 </div>
 
                 {/* List of Voiceovers */}
