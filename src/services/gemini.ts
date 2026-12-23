@@ -39,6 +39,109 @@ export type SpeechSegment = {
   gapAfterSec: number;
 };
 
+export type FitRangePlan = {
+  wordCount: number;
+  paragraphCount: number;
+  windowSec: number;
+  pauseBudgetSec: number;
+  speechSec: number;
+  rawWpm: number;
+  targetWpm: number;
+  warning: string | null;
+  valid: boolean;
+};
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+export function calculateFitRangePlan(
+  text: string,
+  startSec: number,
+  endSec: number,
+  paraPauseSec = 1.2
+): FitRangePlan {
+  const windowSec = isFinite(startSec) && isFinite(endSec) ? Math.round((endSec - startSec) * 100) / 100 : 0;
+  const wordCount = countWords(text);
+  const paragraphs = text.trim() ? text.trim().split(/\n+/).map((p) => p.trim()).filter(Boolean) : [];
+  const paragraphCount = paragraphs.length;
+  const pause = clampParaPause(paraPauseSec);
+  const rawPauseBudget = Math.max(0, paragraphCount - 1) * pause;
+
+  if (!isFinite(windowSec) || windowSec <= 0.2) {
+    return {
+      wordCount,
+      paragraphCount,
+      windowSec: Math.max(0, windowSec),
+      pauseBudgetSec: rawPauseBudget,
+      speechSec: 0,
+      rawWpm: 0,
+      targetWpm: AI_WPM_DEFAULT,
+      warning: 'End time must be greater than Start time.',
+      valid: false,
+    };
+  }
+
+  if (wordCount === 0) {
+    return {
+      wordCount: 0,
+      paragraphCount: 0,
+      windowSec,
+      pauseBudgetSec: 0,
+      speechSec: windowSec,
+      rawWpm: 0,
+      targetWpm: AI_WPM_DEFAULT,
+      warning: null,
+      valid: false,
+    };
+  }
+
+  const pauseBudgetSec = Math.min(rawPauseBudget, windowSec * 0.6);
+  const speechSec = Math.max(0.5, windowSec - pauseBudgetSec);
+  const rawWpm = Math.round(wordCount / (speechSec / 60));
+  const targetWpm = clampWpm(rawWpm);
+
+  let warning: string | null = null;
+  if (rawWpm > 210) {
+    warning = `Script needs ~${rawWpm} WPM to fit ${windowSec.toFixed(1)}s. Trim text or widen Start–End.`;
+  } else if (rawWpm < 60) {
+    warning = `Script needs ~${rawWpm} WPM to fill ${windowSec.toFixed(1)}s. Add text or shorten Start–End.`;
+  } else if (rawPauseBudget > windowSec * 0.5) {
+    warning = `Paragraph pauses (${rawPauseBudget.toFixed(1)}s) take over half the window; consider lowering Para pause.`;
+  }
+
+  return {
+    wordCount,
+    paragraphCount,
+    windowSec,
+    pauseBudgetSec: Math.round(pauseBudgetSec * 100) / 100,
+    speechSec: Math.round(speechSec * 100) / 100,
+    rawWpm,
+    targetWpm,
+    warning,
+    valid: true,
+  };
+}
+
+export function computeAutoFitSpeed(
+  actualDurationSec: number,
+  targetWindowSec: number
+): { speed: number; clamped: boolean; fittedDurationSec: number } {
+  if (!isFinite(actualDurationSec) || actualDurationSec <= 0 || !isFinite(targetWindowSec) || targetWindowSec <= 0.1) {
+    return { speed: 1, clamped: false, fittedDurationSec: actualDurationSec > 0 ? actualDurationSec : 5 };
+  }
+  const raw = actualDurationSec / targetWindowSec;
+  const clampedVal = Math.min(2, Math.max(0.5, raw));
+  const speed = Math.round(clampedVal * 100) / 100;
+  return {
+    speed,
+    clamped: raw < 0.5 || raw > 2.0,
+    fittedDurationSec: actualDurationSec / speed,
+  };
+}
+
 export function clampWpm(wpm?: number): number {
   if (typeof wpm !== 'number' || !isFinite(wpm)) return AI_WPM_DEFAULT;
   return Math.round(Math.min(AI_WPM_MAX, Math.max(AI_WPM_MIN, wpm)));

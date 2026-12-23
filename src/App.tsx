@@ -10,6 +10,9 @@ import { get, set } from 'idb-keyval';
 import {
   generateAIVoice,
   formatAIVoiceError,
+  calculateFitRangePlan,
+  computeAutoFitSpeed,
+  countWords,
   AI_PACE_PRESETS,
   AI_PARA_PAUSE_OPTIONS,
   AI_WPM_MIN,
@@ -435,6 +438,9 @@ function VidoCutApp() {
   const [aiPaceWpm, setAiPaceWpm] = useState<number>(AI_WPM_DEFAULT);
   const [aiParaPause, setAiParaPause] = useState<number>(1.2);
   const [aiPunctuationPauses, setAiPunctuationPauses] = useState<boolean>(true);
+  const [aiFitToRange, setAiFitToRange] = useState<boolean>(false);
+  const [aiRangeStart, setAiRangeStart] = useState<number>(0);
+  const [aiRangeEnd, setAiRangeEnd] = useState<number>(10);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiVoiceStatus, setAiVoiceStatus] = useState<string | null>(null);
   const [aiVoiceError, setAiVoiceError] = useState<AIVoiceErrorInfo | null>(null);
@@ -1378,25 +1384,72 @@ function VidoCutApp() {
     }
   };
 
+  const aiWordCount = countWords(aiText);
+  const aiFitPlan = aiFitToRange
+    ? calculateFitRangePlan(aiText, aiRangeStart, aiRangeEnd, aiParaPause)
+    : null;
+  const effectiveAiWpm = aiFitPlan?.valid ? aiFitPlan.targetWpm : aiPaceWpm;
+
+  const fillAiRangeFromSelectedClip = () => {
+    const clip = videoState.clips.find(c => c.id === selectedClipId) || videoState.clips[0];
+    if (clip) {
+      const start = Math.round(getClipGlobalStart(clip.id) * 10) / 10;
+      const dur = Math.max(0.5, (clip.trimEnd || clip.duration || 5) - (clip.trimStart || 0));
+      setAiRangeStart(start);
+      setAiRangeEnd(Math.round((start + dur) * 10) / 10);
+    } else {
+      const start = Math.round(currentTime * 10) / 10;
+      setAiRangeStart(start);
+      setAiRangeEnd(Math.round((start + 10) * 10) / 10);
+    }
+    setAiFitToRange(true);
+  };
+
   // Voiceover: AI
   const handleGenerateAIVoice = async () => {
     const script = aiText.trim();
     if (!script) return;
+    if (aiFitToRange && (!isFinite(aiRangeStart) || !isFinite(aiRangeEnd) || aiRangeEnd <= aiRangeStart + 0.2)) {
+      setAiVoiceError({
+        title: 'Invalid Start / End range',
+        detail: 'End time must be at least 0.2s after Start time when Fit Start → End is enabled.',
+        raw: `Invalid AI Voice range: start=${aiRangeStart}, end=${aiRangeEnd}`,
+      });
+      return;
+    }
+
+    const useFitRange = aiFitToRange && aiRangeEnd > aiRangeStart + 0.2;
+    const targetStart = useFitRange ? Math.max(0, aiRangeStart) : undefined;
+    const targetWindowSec = useFitRange ? Math.round((aiRangeEnd - Math.max(0, aiRangeStart)) * 100) / 100 : undefined;
+    const requestedWpm = useFitRange && aiFitPlan?.valid ? aiFitPlan.targetWpm : aiPaceWpm;
+
     setIsGeneratingAi(true);
     setAiVoiceError(null);
     setAiVoiceStatus('Generating AI voice...');
     try {
       const { url, file, duration, paceWpm } = await generateAIVoice(script, aiVoice, {
         pace: {
-          wpm: aiPaceWpm,
+          wpm: requestedWpm,
           paraPauseSec: aiParaPause,
           punctuationPauses: aiPunctuationPauses,
         },
         onProgress: setAiVoiceStatus,
       });
-      addVoiceover(url, 'ai', script, file, duration, paceWpm);
+
+      const fit = targetWindowSec && duration && isFinite(duration) && duration > 0
+        ? computeAutoFitSpeed(duration, targetWindowSec)
+        : { speed: 1, clamped: false, fittedDurationSec: duration && isFinite(duration) && duration > 0 ? duration : (targetWindowSec || 5) };
+
+      addVoiceover(url, 'ai', script, file, duration, {
+        paceWpm: paceWpm ?? requestedWpm,
+        startTimeOverride: targetStart,
+        initialSpeed: fit.speed,
+        targetWindowSec,
+      });
+
       if (videoState.clips.length === 0) {
-        const placeholderDuration = duration && isFinite(duration) && duration > 0 ? duration : 5;
+        const placeholderEnd = (targetStart ?? 0) + fit.fittedDurationSec;
+        const placeholderDuration = Math.max(5, isFinite(placeholderEnd) && placeholderEnd > 0 ? placeholderEnd : 5);
         const placeholderId = Math.random().toString(36).substr(2, 9);
         setVideoState(prev => prev.clips.length > 0 ? prev : {
           ...prev,
@@ -1859,24 +1912,34 @@ function VidoCutApp() {
     text?: string,
     file?: File | Blob,
     initialDuration?: number,
-    paceWpm?: number
+    options?: {
+      paceWpm?: number;
+      startTimeOverride?: number;
+      initialSpeed?: number;
+      targetWindowSec?: number;
+    }
   ) => {
-    const clipInfo = getClipAtTime(currentTime);
+    const anchorTime = typeof options?.startTimeOverride === 'number' && isFinite(options.startTimeOverride) && options.startTimeOverride >= 0
+      ? options.startTimeOverride
+      : currentTime;
+    const clipInfo = getClipAtTime(anchorTime);
     
-    // Calculate relative start time (time within the current clip's duration)
-    let relativeStartTime = 0;
+    // Calculate relative start time (time within the host clip, or global offset when unanchored)
+    let relativeStartTime = anchorTime;
     if (clipInfo) {
       let clipGlobalStart = 0;
       for (const c of videoState.clips) {
         if (c.id === clipInfo.clip.id) break;
         clipGlobalStart += (c.trimEnd - c.trimStart);
       }
-      relativeStartTime = currentTime - clipGlobalStart;
+      relativeStartTime = anchorTime - clipGlobalStart;
     }
 
     const newVoiceoverId = Math.random().toString(36).substr(2, 9);
     const displayName = text || (file && (file as File).name ? (file as File).name : 'Audio Track');
-    const resolvedDuration = initialDuration && isFinite(initialDuration) && initialDuration > 0 ? initialDuration : 5;
+    const resolvedBaseDuration = initialDuration && isFinite(initialDuration) && initialDuration > 0 ? initialDuration : 5;
+    const resolvedSpeed = speedOf(options?.initialSpeed);
+    const targetWindowSec = options?.targetWindowSec;
 
     const newVoiceover: Voiceover = {
       id: newVoiceoverId,
@@ -1886,10 +1949,10 @@ function VidoCutApp() {
       relativeStartTime,
       type,
       text: displayName,
-      duration: resolvedDuration,
-      baseDuration: resolvedDuration,
-      speed: 1,
-      ...(paceWpm ? { paceWpm } : {}),
+      duration: resolvedBaseDuration / resolvedSpeed,
+      baseDuration: resolvedBaseDuration,
+      speed: resolvedSpeed,
+      ...(options?.paceWpm ? { paceWpm: options.paceWpm } : {}),
       trackId: activeAudioTrackIdRef.current
     };
 
@@ -1901,6 +1964,10 @@ function VidoCutApp() {
           ...prev,
           voiceovers: prev.voiceovers.map(v => {
             if (v.id !== newVoiceoverId) return v;
+            if (targetWindowSec && targetWindowSec > 0.1) {
+              const fit = computeAutoFitSpeed(audioEl.duration, targetWindowSec);
+              return { ...v, baseDuration: audioEl.duration, speed: fit.speed, duration: fit.fittedDurationSec };
+            }
             const s = speedOf(v.speed);
             return { ...v, baseDuration: audioEl.duration, duration: audioEl.duration / s };
           })
@@ -3902,7 +3969,7 @@ function VidoCutApp() {
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0">Pace</span>
                       <button
                         type="button"
-                        onClick={() => setAiPaceWpm(prev => clampWpm(prev - 5))}
+                        onClick={() => { setAiFitToRange(false); setAiPaceWpm(prev => clampWpm(prev - 5)); }}
                         title="Slower (-5 WPM)"
                         aria-label="Decrease AI voice pace by 5 WPM"
                         className="w-6 h-6 shrink-0 flex items-center justify-center rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300"
@@ -3914,14 +3981,14 @@ function VidoCutApp() {
                         min={AI_WPM_MIN}
                         max={AI_WPM_MAX}
                         step={1}
-                        value={aiPaceWpm}
-                        onChange={(e) => setAiPaceWpm(clampWpm(Number(e.target.value)))}
+                        value={effectiveAiWpm}
+                        onChange={(e) => { setAiFitToRange(false); setAiPaceWpm(clampWpm(Number(e.target.value))); }}
                         aria-label="AI voice reading pace in words per minute"
                         className="flex-1 min-w-0 accent-accent cursor-pointer"
                       />
                       <button
                         type="button"
-                        onClick={() => setAiPaceWpm(prev => clampWpm(prev + 5))}
+                        onClick={() => { setAiFitToRange(false); setAiPaceWpm(prev => clampWpm(prev + 5)); }}
                         title="Faster (+5 WPM)"
                         aria-label="Increase AI voice pace by 5 WPM"
                         className="w-6 h-6 shrink-0 flex items-center justify-center rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300"
@@ -3932,7 +3999,7 @@ function VidoCutApp() {
                         data-testid="ai-voice-wpm-value"
                         className="text-xs font-mono font-bold text-accent whitespace-nowrap shrink-0 min-w-[60px] text-right"
                       >
-                        {aiPaceWpm} WPM
+                        {effectiveAiWpm} WPM
                       </span>
                     </div>
 
@@ -3941,11 +4008,11 @@ function VidoCutApp() {
                         <button
                           key={preset.label}
                           type="button"
-                          onClick={() => setAiPaceWpm(preset.wpm)}
+                          onClick={() => { setAiFitToRange(false); setAiPaceWpm(preset.wpm); }}
                           title={`${preset.label} (${preset.wpm} WPM)`}
                           className={cn(
                             "py-1.5 text-[10px] font-bold rounded-lg border transition-all",
-                            aiPaceWpm === preset.wpm
+                            !aiFitToRange && aiPaceWpm === preset.wpm
                               ? "bg-accent border-accent text-white"
                               : "bg-white/5 border-white/10 text-slate-400 hover:bg-white/10"
                           )}
@@ -3987,6 +4054,123 @@ function VidoCutApp() {
                         <Sparkles className="w-3 h-3" />
                         Punctuation pauses
                       </button>
+                    </div>
+
+                    {/* Fit Start -> End (auto WPM from word count + exact auto-fit speed) */}
+                    <div
+                      data-testid="ai-voice-fit-range"
+                      className="pt-2 border-t border-white/10 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          data-testid="ai-voice-fit-toggle"
+                          aria-pressed={aiFitToRange}
+                          onClick={() => {
+                            if (!aiFitToRange) {
+                              if (aiRangeEnd <= aiRangeStart || (aiRangeStart === 0 && aiRangeEnd === 10 && videoState.clips.length > 0)) {
+                                fillAiRangeFromSelectedClip();
+                              } else {
+                                setAiFitToRange(true);
+                              }
+                            } else {
+                              setAiFitToRange(false);
+                            }
+                          }}
+                          className={cn(
+                            "px-2.5 py-1 rounded-md border text-[11px] font-bold transition-all",
+                            aiFitToRange
+                              ? "bg-accent border-accent text-white"
+                              : "bg-white/5 border-white/10 text-slate-300 hover:bg-white/10"
+                          )}
+                        >
+                          Fit Start → End
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="ai-voice-fit-clip"
+                          onClick={fillAiRangeFromSelectedClip}
+                          title="Set Start and End to the selected timeline clip"
+                          className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-semibold text-slate-300 transition-all"
+                        >
+                          Selected Clip
+                        </button>
+                      </div>
+
+                      {aiFitToRange && (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="font-semibold uppercase">Start (s)</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setAiRangeStart(Math.round(currentTime * 10) / 10)}
+                                  title="Set Start from playhead"
+                                  className="text-accent hover:underline font-mono"
+                                >
+                                  @Playhead
+                                </button>
+                              </div>
+                              <input
+                                type="number"
+                                step={0.1}
+                                min={0}
+                                aria-label="AI voice start time in seconds"
+                                value={aiRangeStart}
+                                onChange={(e) => setAiRangeStart(Math.max(0, Number(e.target.value) || 0))}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-white/15 text-xs font-mono text-white outline-none focus:border-accent"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="font-semibold uppercase">End (s)</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setAiRangeEnd(Math.round(currentTime * 10) / 10)}
+                                  title="Set End from playhead"
+                                  className="text-accent hover:underline font-mono"
+                                >
+                                  @Playhead
+                                </button>
+                              </div>
+                              <input
+                                type="number"
+                                step={0.1}
+                                min={0}
+                                aria-label="AI voice end time in seconds"
+                                value={aiRangeEnd}
+                                onChange={(e) => setAiRangeEnd(Math.max(0, Number(e.target.value) || 0))}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-white/15 text-xs font-mono text-white outline-none focus:border-accent"
+                              />
+                            </div>
+                          </div>
+
+                          <div
+                            data-testid="ai-voice-fit-summary"
+                            className="text-[11px] font-mono text-slate-300 bg-black/25 border border-white/10 rounded-lg px-2.5 py-1.5"
+                          >
+                            {aiFitPlan?.valid ? (
+                              <span>
+                                Window <strong className="text-white">{aiFitPlan.windowSec.toFixed(1)}s</strong> · {aiFitPlan.wordCount} words → Auto <strong className="text-accent">{aiFitPlan.targetWpm} WPM</strong>
+                                {aiFitPlan.pauseBudgetSec > 0 ? ` (${aiFitPlan.pauseBudgetSec.toFixed(1)}s pauses)` : ''}
+                              </span>
+                            ) : aiRangeEnd > aiRangeStart + 0.2 ? (
+                              <span>
+                                Window <strong className="text-white">{(aiRangeEnd - aiRangeStart).toFixed(1)}s</strong> · {aiWordCount} words · Enter text to calculate WPM
+                              </span>
+                            ) : (
+                              <span className="text-amber-300">Set End time greater than Start time</span>
+                            )}
+                          </div>
+
+                          {aiFitPlan?.warning && (
+                            <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-400/30 rounded-lg px-2.5 py-1.5 leading-snug">
+                              {aiFitPlan.warning}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
