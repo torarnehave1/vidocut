@@ -11,11 +11,13 @@ export interface AudioInput {
   inputName: string;
   /** Where this track lands on the output timeline (seconds). */
   startSec: number;
-  /** How long this track plays for (seconds). */
+  /** How long this track plays on the output timeline (seconds, after speed scaling). */
   durationSec: number;
   /** Offset within the SOURCE file to start reading from (seconds). */
   sourceStartSec: number;
   volume: number;
+  /** Playback/export speed multiplier (0.5–2.0, pitch-preserving via ffmpeg atempo). Missing = 1. */
+  speed?: number;
 }
 
 const ffmpeg = new FFmpeg();
@@ -223,10 +225,16 @@ export function buildFfmpegCommand(videoInputName: string, durationSec: number, 
     const startMs = Math.max(0, Math.round(a.startSec * 1000));
     const label = `a${i}`;
     const srcStart = Math.max(0, a.sourceStartSec);
+    const speed = typeof a.speed === 'number' && isFinite(a.speed)
+      ? Math.min(2, Math.max(0.5, a.speed))
+      : 1;
+    const srcDuration = a.durationSec * speed;
+    const tempoFilter = Math.abs(speed - 1) > 0.001 ? `atempo=${speed.toFixed(4)},` : '';
     branches.push(
       `[${ffmpegInputIdx}:a]` +
-      `atrim=start=${srcStart.toFixed(3)}:end=${(srcStart + a.durationSec).toFixed(3)},` +
+      `atrim=start=${srcStart.toFixed(3)}:end=${(srcStart + srcDuration).toFixed(3)},` +
       `asetpts=PTS-STARTPTS,` +
+      tempoFilter +
       `adelay=${startMs}|${startMs},` +
       `volume=${a.volume.toFixed(5)}` +
       `[${label}]`

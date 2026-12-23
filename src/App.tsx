@@ -1,13 +1,23 @@
 import React, { useState, useRef, useEffect, createContext, useContext } from 'react';
 import {
   Play, Pause, Square, RotateCcw, SkipBack, Scissors, Mic, Type, Download,
-  Trash2, Plus, Volume2, VolumeX, Music, Wand2, Upload, ChevronRight,
+  Trash2, Plus, Minus, Gauge, Volume2, VolumeX, Music, Wand2, Upload, ChevronRight,
   ChevronLeft, X, Save, Image as ImageIcon, GripVertical, ZoomIn, ZoomOut, Maximize2,
   Copy, AlignLeft, AlignCenter, AlignRight, Sliders, Sparkles, FolderDown, FolderUp, FolderOpen, FilePlus, MoreHorizontal, Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'framer-motion';
 import { get, set } from 'idb-keyval';
-import { generateAIVoice, formatAIVoiceError, type AIVoiceErrorInfo } from './services/gemini';
+import {
+  generateAIVoice,
+  formatAIVoiceError,
+  AI_PACE_PRESETS,
+  AI_PARA_PAUSE_OPTIONS,
+  AI_WPM_MIN,
+  AI_WPM_MAX,
+  AI_WPM_DEFAULT,
+  clampWpm,
+  type AIVoiceErrorInfo,
+} from './services/gemini';
 import { Subtitle, Voiceover, VideoState, VideoClip, AudioTrack } from './types';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -23,6 +33,8 @@ function cn(...inputs: ClassValue[]) {
 
 /** Volume stored on a clip/voiceover (0–1); missing or invalid means full volume. */
 const volumeOf = (v?: number) => (typeof v === 'number' && isFinite(v) ? Math.min(1, Math.max(0, v)) : 1);
+/** Playback/export speed multiplier (0.5–2.0); missing or invalid means 1.0x. */
+const speedOf = (s?: number) => (typeof s === 'number' && isFinite(s) ? Math.min(2, Math.max(0.5, Math.round(s * 100) / 100)) : 1);
 
 /**
  * Slider position (0–1) → amplitude gain on an even-sounding curve: every halving
@@ -420,6 +432,9 @@ function VidoCutApp() {
   const [isRecording, setIsRecording] = useState(false);
   const [aiText, setAiText] = useState('');
   const [aiVoice, setAiVoice] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Kore');
+  const [aiPaceWpm, setAiPaceWpm] = useState<number>(AI_WPM_DEFAULT);
+  const [aiParaPause, setAiParaPause] = useState<number>(1.2);
+  const [aiPunctuationPauses, setAiPunctuationPauses] = useState<boolean>(true);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [aiVoiceStatus, setAiVoiceStatus] = useState<string | null>(null);
   const [aiVoiceError, setAiVoiceError] = useState<AIVoiceErrorInfo | null>(null);
@@ -696,6 +711,26 @@ function VidoCutApp() {
     setVideoState(prev => ({
       ...prev,
       voiceovers: prev.voiceovers.map(v => v.id === id ? { ...v, volume: volumeOf(volume) } : v)
+    }));
+  };
+
+  const setVoiceoverSpeed = (id: string, speed: number) => {
+    const nextSpeed = speedOf(speed);
+    setVideoState(prev => ({
+      ...prev,
+      voiceovers: prev.voiceovers.map(v => {
+        if (v.id !== id) return v;
+        const prevSpeed = speedOf(v.speed);
+        const base = (typeof v.baseDuration === 'number' && isFinite(v.baseDuration) && v.baseDuration > 0)
+          ? v.baseDuration
+          : (v.duration && isFinite(v.duration) && v.duration > 0 ? v.duration * prevSpeed : 5);
+        return {
+          ...v,
+          speed: nextSpeed,
+          baseDuration: base,
+          duration: base / nextSpeed,
+        };
+      })
     }));
   };
 
@@ -1234,7 +1269,9 @@ function VidoCutApp() {
 
           return {
             ...prev,
-            voiceovers: prev.voiceovers.map(v => v.id === vId ? { ...v, clipId: targetClipId, relativeStartTime, duration: newDur } : v)
+            voiceovers: prev.voiceovers.map(v => v.id === vId
+              ? { ...v, clipId: targetClipId, relativeStartTime, duration: newDur, baseDuration: newDur * speedOf(v.speed) }
+              : v)
           };
         }
 
@@ -1244,7 +1281,9 @@ function VidoCutApp() {
 
           return {
             ...prev,
-            voiceovers: prev.voiceovers.map(v => v.id === draggingState.id ? { ...v, duration: newDur } : v)
+            voiceovers: prev.voiceovers.map(v => v.id === draggingState.id
+              ? { ...v, duration: newDur, baseDuration: newDur * speedOf(v.speed) }
+              : v)
           };
         }
 
@@ -1347,8 +1386,15 @@ function VidoCutApp() {
     setAiVoiceError(null);
     setAiVoiceStatus('Generating AI voice...');
     try {
-      const { url, file, duration } = await generateAIVoice(script, aiVoice, setAiVoiceStatus);
-      addVoiceover(url, 'ai', script, file, duration);
+      const { url, file, duration, paceWpm } = await generateAIVoice(script, aiVoice, {
+        pace: {
+          wpm: aiPaceWpm,
+          paraPauseSec: aiParaPause,
+          punctuationPauses: aiPunctuationPauses,
+        },
+        onProgress: setAiVoiceStatus,
+      });
+      addVoiceover(url, 'ai', script, file, duration, paceWpm);
       if (videoState.clips.length === 0) {
         const placeholderDuration = duration && isFinite(duration) && duration > 0 ? duration : 5;
         const placeholderId = Math.random().toString(36).substr(2, 9);
@@ -1759,6 +1805,7 @@ function VidoCutApp() {
             durationSec: v.duration || 10,
             sourceStartSec: offset,
             volume: gainOf(v.volume),
+            speed: speedOf(v.speed),
           });
           audioIdx++;
         } catch (err) {
@@ -1806,7 +1853,14 @@ function VidoCutApp() {
     }
   };
 
-  const addVoiceover = (url: string, type: 'recorded' | 'ai' | 'extracted', text?: string, file?: File | Blob, initialDuration?: number) => {
+  const addVoiceover = (
+    url: string,
+    type: 'recorded' | 'ai' | 'extracted',
+    text?: string,
+    file?: File | Blob,
+    initialDuration?: number,
+    paceWpm?: number
+  ) => {
     const clipInfo = getClipAtTime(currentTime);
     
     // Calculate relative start time (time within the current clip's duration)
@@ -1822,6 +1876,7 @@ function VidoCutApp() {
 
     const newVoiceoverId = Math.random().toString(36).substr(2, 9);
     const displayName = text || (file && (file as File).name ? (file as File).name : 'Audio Track');
+    const resolvedDuration = initialDuration && isFinite(initialDuration) && initialDuration > 0 ? initialDuration : 5;
 
     const newVoiceover: Voiceover = {
       id: newVoiceoverId,
@@ -1831,7 +1886,10 @@ function VidoCutApp() {
       relativeStartTime,
       type,
       text: displayName,
-      duration: initialDuration && isFinite(initialDuration) && initialDuration > 0 ? initialDuration : 5,
+      duration: resolvedDuration,
+      baseDuration: resolvedDuration,
+      speed: 1,
+      ...(paceWpm ? { paceWpm } : {}),
       trackId: activeAudioTrackIdRef.current
     };
 
@@ -1841,7 +1899,11 @@ function VidoCutApp() {
       if (audioEl.duration && isFinite(audioEl.duration)) {
         setVideoState(prev => ({
           ...prev,
-          voiceovers: prev.voiceovers.map(v => v.id === newVoiceoverId ? { ...v, duration: audioEl.duration } : v)
+          voiceovers: prev.voiceovers.map(v => {
+            if (v.id !== newVoiceoverId) return v;
+            const s = speedOf(v.speed);
+            return { ...v, baseDuration: audioEl.duration, duration: audioEl.duration / s };
+          })
         }));
       }
     };
@@ -2203,11 +2265,16 @@ function VidoCutApp() {
         return;
       }
       audio.volume = gainOf(v.volume);
+      const vSpeed = speedOf(v.speed);
+      if (Math.abs(audio.playbackRate - vSpeed) > 0.001) {
+        audio.playbackRate = vSpeed;
+      }
+      if ('preservesPitch' in audio) (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
 
       const vDuration = v.duration || 5;
 
       if (currentTime >= vGlobalStart && currentTime < vGlobalStart + vDuration) {
-        let offset = currentTime - vGlobalStart;
+        let offset = (currentTime - vGlobalStart) * vSpeed;
         if (v.clipId && v.type === 'extracted') {
           const clip = videoState.clips.find(c => c.id === v.clipId);
           if (clip && isFinite(clip.trimStart)) {
@@ -2218,7 +2285,7 @@ function VidoCutApp() {
         if (audio.paused) {
           audio.currentTime = Math.max(0, offset);
           audio.play().catch(() => {});
-        } else if (Math.abs(audio.currentTime - offset) > 0.3) {
+        } else if (Math.abs(audio.currentTime - offset) > 0.3 * Math.max(1, vSpeed)) {
           audio.currentTime = Math.max(0, offset);
         }
       } else {
@@ -3400,7 +3467,9 @@ function VidoCutApp() {
                               <Mic className="w-3.5 h-3.5 text-purple-400 shrink-0" />
                             )}
                             <span className="truncate text-[10px] font-bold">{v.text || 'Audio Track'}</span>
-                            <span className="text-[9px] opacity-70 font-mono shrink-0 ml-auto">({vDur.toFixed(1)}s)</span>
+                            <span className="text-[9px] opacity-70 font-mono shrink-0 ml-auto">
+                              ({vDur.toFixed(1)}s{speedOf(v.speed) !== 1 ? ` · ${speedOf(v.speed).toFixed(2).replace(/\.?0+$/, '')}x` : ''})
+                            </span>
                           </div>
 
                           {isSelected && (
@@ -3823,6 +3892,104 @@ function VidoCutApp() {
                       </button>
                     ))}
                   </div>
+
+                  {/* Audio Studio–style Pace Controls */}
+                  <div
+                    data-testid="ai-voice-pace-controls"
+                    className="p-3 bg-white/[0.04] border border-white/10 rounded-xl space-y-2.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0">Pace</span>
+                      <button
+                        type="button"
+                        onClick={() => setAiPaceWpm(prev => clampWpm(prev - 5))}
+                        title="Slower (-5 WPM)"
+                        aria-label="Decrease AI voice pace by 5 WPM"
+                        className="w-6 h-6 shrink-0 flex items-center justify-center rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <input
+                        type="range"
+                        min={AI_WPM_MIN}
+                        max={AI_WPM_MAX}
+                        step={1}
+                        value={aiPaceWpm}
+                        onChange={(e) => setAiPaceWpm(clampWpm(Number(e.target.value)))}
+                        aria-label="AI voice reading pace in words per minute"
+                        className="flex-1 min-w-0 accent-accent cursor-pointer"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setAiPaceWpm(prev => clampWpm(prev + 5))}
+                        title="Faster (+5 WPM)"
+                        aria-label="Increase AI voice pace by 5 WPM"
+                        className="w-6 h-6 shrink-0 flex items-center justify-center rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                      <span
+                        data-testid="ai-voice-wpm-value"
+                        className="text-xs font-mono font-bold text-accent whitespace-nowrap shrink-0 min-w-[60px] text-right"
+                      >
+                        {aiPaceWpm} WPM
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {AI_PACE_PRESETS.map(preset => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setAiPaceWpm(preset.wpm)}
+                          title={`${preset.label} (${preset.wpm} WPM)`}
+                          className={cn(
+                            "py-1.5 text-[10px] font-bold rounded-lg border transition-all",
+                            aiPaceWpm === preset.wpm
+                              ? "bg-accent border-accent text-white"
+                              : "bg-white/5 border-white/10 text-slate-400 hover:bg-white/10"
+                          )}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-400 whitespace-nowrap">
+                        <span>Para pause:</span>
+                        <select
+                          value={aiParaPause}
+                          onChange={(e) => setAiParaPause(Number(e.target.value))}
+                          aria-label="Paragraph pause in seconds"
+                          title="Breath pause between paragraphs"
+                          className="px-1.5 py-1 rounded-md bg-surface border border-white/15 text-xs font-mono text-slate-200 outline-none focus:border-accent"
+                        >
+                          {AI_PARA_PAUSE_OPTIONS.map(sec => (
+                            <option key={sec} value={sec}>
+                              {sec.toFixed(1)}s
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setAiPunctuationPauses(prev => !prev)}
+                        aria-pressed={aiPunctuationPauses}
+                        title="Pause gently on em-dashes, commas, colons, and periods"
+                        className={cn(
+                          "flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-all",
+                          aiPunctuationPauses
+                            ? "bg-accent/20 border-accent/50 text-blue-200"
+                            : "bg-white/5 border-white/10 text-slate-400 hover:bg-white/10"
+                        )}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        Punctuation pauses
+                      </button>
+                    </div>
+                  </div>
+
                   <textarea 
                     value={aiText}
                     onChange={(e) => {
@@ -3923,8 +4090,11 @@ function VidoCutApp() {
                           <div>
                             <div className="text-[10px] font-bold text-accent uppercase mb-1">
                               {audioTracks.find(t => t.id === trackIdOf(v))?.name}
+                              {v.paceWpm ? <span className="ml-1.5 text-slate-400 font-mono normal-case">{v.paceWpm} WPM</span> : null}
                             </div>
-                            <div className="text-xs font-mono text-slate-400">{formatTime(getVoiceoverGlobalTime(v))}</div>
+                            <div className="text-xs font-mono text-slate-400">
+                              {formatTime(getVoiceoverGlobalTime(v))} · {(v.duration || 5).toFixed(1)}s
+                            </div>
                             <div className="text-sm font-medium truncate max-w-[120px]">{v.text || 'Voice Recording'}</div>
                           </div>
                         </div>
@@ -3950,6 +4120,49 @@ function VidoCutApp() {
                           className="flex-1 accent-accent cursor-pointer"
                         />
                         <span className="w-9 text-right text-xs font-mono text-slate-400">{Math.round(volumeOf(v.volume) * 100)}%</span>
+                      </div>
+                      <div className="space-y-1.5 pl-1" data-testid="voiceover-speed-control">
+                        <div className="flex items-center gap-3">
+                          <Gauge className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={2.0}
+                            step={0.05}
+                            aria-label={`Speed for ${v.text || 'audio track'}`}
+                            value={speedOf(v.speed)}
+                            onChange={(e) => setVoiceoverSpeed(v.id, Number(e.target.value))}
+                            className="flex-1 accent-accent cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setVoiceoverSpeed(v.id, 1)}
+                            title="Reset speed to 1.00x"
+                            className={cn(
+                              "w-11 text-right text-xs font-mono transition-colors",
+                              speedOf(v.speed) !== 1 ? "text-accent font-bold hover:text-white" : "text-slate-400 hover:text-slate-200"
+                            )}
+                          >
+                            {speedOf(v.speed).toFixed(2)}x
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-1 pl-6">
+                          {[0.75, 0.9, 1, 1.15, 1.25, 1.5].map(preset => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setVoiceoverSpeed(v.id, preset)}
+                              className={cn(
+                                "px-1.5 py-0.5 text-[10px] font-mono rounded border transition-all",
+                                Math.abs(speedOf(v.speed) - preset) < 0.005
+                                  ? "bg-accent/25 border-accent text-white font-bold"
+                                  : "bg-white/5 border-white/10 text-slate-400 hover:bg-white/10"
+                              )}
+                            >
+                              {preset}x
+                            </button>
+                          ))}
+                        </div>
                       </div>
                       </div>
                     ))}

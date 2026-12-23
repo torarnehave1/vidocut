@@ -3,8 +3,79 @@ import { readStoredToken, readStoredUser } from '../lib/auth';
 const GEMINI_SPEECH_URL = 'https://gemini.vegvisr.org/speech';
 const MAX_CHUNK_CHARS = 1800;
 const CHUNK_GAP_SECONDS = 0.25;
+const MAX_PER_PARAGRAPH_CALLS = 6;
+
+export const AI_WPM_MIN = 40;
+export const AI_WPM_MAX = 240;
+export const AI_WPM_DEFAULT = 135;
+
+export const AI_PACE_PRESETS = [
+  { label: 'Slow', wpm: 75 },
+  { label: 'Calm', wpm: 100 },
+  { label: 'Natural', wpm: 135 },
+  { label: 'Brisk', wpm: 170 },
+] as const;
+
+export const AI_PARA_PAUSE_OPTIONS = [0, 0.6, 1.0, 1.2, 1.6, 2.0, 2.5, 3.0] as const;
 
 export type AIVoiceName = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+
+export type AIVoicePaceOptions = {
+  /** Target speaking pace in words per minute (40–240, default 135). */
+  wpm?: number;
+  /** Pause between paragraphs in seconds (0–3.0, default 1.2). */
+  paraPauseSec?: number;
+  /** Pause gently on commas, colons, em-dashes, and sentence endings (default true). */
+  punctuationPauses?: boolean;
+};
+
+export type GenerateAIVoiceOptions = {
+  pace?: AIVoicePaceOptions;
+  onProgress?: (status: string) => void;
+};
+
+export type SpeechSegment = {
+  text: string;
+  gapAfterSec: number;
+};
+
+export function clampWpm(wpm?: number): number {
+  if (typeof wpm !== 'number' || !isFinite(wpm)) return AI_WPM_DEFAULT;
+  return Math.round(Math.min(AI_WPM_MAX, Math.max(AI_WPM_MIN, wpm)));
+}
+
+export function clampParaPause(sec?: number): number {
+  if (typeof sec !== 'number' || !isFinite(sec)) return 1.2;
+  return Math.max(0, Math.min(5, Math.round(sec * 10) / 10));
+}
+
+export function buildSpeechStyle(pace?: AIVoicePaceOptions, includeParagraphCue = false): string {
+  const wpm = clampWpm(pace?.wpm);
+  const punctuation = pace?.punctuationPauses !== false;
+  const paraPause = clampParaPause(pace?.paraPauseSec);
+
+  let tempo: string;
+  if (wpm <= 80) {
+    tempo = `Speak slowly and deliberately at around ${wpm} words per minute, with unhurried articulation and generous breath.`;
+  } else if (wpm <= 115) {
+    tempo = `Speak at a calm, steady, relaxed pace of around ${wpm} words per minute with clear articulation.`;
+  } else if (wpm <= 150) {
+    tempo = `Speak at a natural, conversational pace of around ${wpm} words per minute with clear, effortless flow.`;
+  } else if (wpm <= 190) {
+    tempo = `Speak at a brisk, energetic, crisp pace of around ${wpm} words per minute while staying clear and articulate.`;
+  } else {
+    tempo = `Speak at a fast, lively pace of around ${wpm} words per minute with crisp, clear diction.`;
+  }
+
+  const punctCue = punctuation
+    ? ' Pause gently and naturally at commas, colons, em-dashes, and periods.'
+    : ' Keep transitions across punctuation brief and continuous.';
+  const paraCue = includeParagraphCue && paraPause > 0
+    ? ` Leave about a ${paraPause.toFixed(1)}-second breath pause between paragraphs.`
+    : '';
+
+  return `${tempo}${punctCue}${paraCue}`;
+}
 
 export type AIVoiceAttemptError = {
   model?: string;
@@ -136,6 +207,9 @@ export type GeneratedAIVoice = {
   duration?: number;
   model?: string;
   cached?: boolean;
+  style?: string;
+  paceWpm?: number;
+  styleFallback?: boolean;
 };
 
 type ParsedWav = {
@@ -213,6 +287,43 @@ export function splitTextIntoChunks(rawText: string, maxLen = MAX_CHUNK_CHARS): 
   }
   if (current) chunks.push(current);
   return chunks;
+}
+
+export function splitTextIntoSpeechSegments(
+  rawText: string,
+  paraPauseSec = 1.2,
+  maxLen = MAX_CHUNK_CHARS
+): { segments: SpeechSegment[]; usedParagraphSplit: boolean } {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { segments: [], usedParagraphSplit: false };
+
+  const pause = clampParaPause(paraPauseSec);
+  const paragraphs = trimmed.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+
+  if (paragraphs.length > 1 && pause > 0 && paragraphs.length <= MAX_PER_PARAGRAPH_CALLS) {
+    const segments: SpeechSegment[] = [];
+    for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+      const subChunks = splitTextIntoChunks(paragraphs[pIdx], maxLen);
+      for (let cIdx = 0; cIdx < subChunks.length; cIdx++) {
+        const isLastSub = cIdx === subChunks.length - 1;
+        const isLastPara = pIdx === paragraphs.length - 1;
+        segments.push({
+          text: subChunks[cIdx],
+          gapAfterSec: isLastPara && isLastSub ? 0 : isLastSub ? pause : CHUNK_GAP_SECONDS,
+        });
+      }
+    }
+    return { segments, usedParagraphSplit: true };
+  }
+
+  const chunks = splitTextIntoChunks(trimmed, maxLen);
+  return {
+    segments: chunks.map((text, idx) => ({
+      text,
+      gapAfterSec: idx === chunks.length - 1 ? 0 : CHUNK_GAP_SECONDS,
+    })),
+    usedParagraphSplit: false,
+  };
 }
 
 function readAscii(view: DataView, offset: number, length: number): string {
@@ -326,34 +437,40 @@ function encodeWav(
   return out;
 }
 
-function combineWavBuffers(buffers: ArrayBuffer[]): { bytes: Uint8Array<ArrayBuffer>; duration?: number } {
-  if (buffers.length === 1) {
-    const parsed = parseWav(buffers[0]);
-    const copy = new Uint8Array(new ArrayBuffer(buffers[0].byteLength));
-    copy.set(new Uint8Array(buffers[0]));
+function combineWavBuffers(
+  items: { buffer: ArrayBuffer; gapAfterSec?: number }[]
+): { bytes: Uint8Array<ArrayBuffer>; duration?: number } {
+  if (items.length === 1) {
+    const parsed = parseWav(items[0].buffer);
+    const copy = new Uint8Array(new ArrayBuffer(items[0].buffer.byteLength));
+    copy.set(new Uint8Array(items[0].buffer));
     return { bytes: copy, duration: parsed?.duration };
   }
 
-  const parsedList = buffers.map(parseWav);
+  const parsedList = items.map((item) => parseWav(item.buffer));
   if (parsedList.some(p => !p || p.audioFormat !== 1)) {
     throw new Error('Could not combine multi-part AI voice audio (unexpected WAV format).');
   }
 
   const first = parsedList[0]!;
-  const gapBytes = new Uint8Array(Math.round(first.sampleRate * CHUNK_GAP_SECONDS) * first.blockAlign);
   const pcmParts: Uint8Array[] = [];
 
   for (let i = 0; i < parsedList.length; i++) {
     const part = parsedList[i]!;
-    if (i > 0 && gapBytes.byteLength > 0) {
-      pcmParts.push(gapBytes);
-    }
     if (part.sampleRate !== first.sampleRate && part.channels === 1 && part.bitsPerSample === 16) {
       pcmParts.push(resamplePcm16Mono(part.data, part.sampleRate, first.sampleRate));
     } else if (part.channels !== first.channels || part.bitsPerSample !== first.bitsPerSample) {
       throw new Error('Could not combine AI voice parts with mismatched audio formats.');
     } else {
       pcmParts.push(part.data);
+    }
+
+    if (i < parsedList.length - 1) {
+      const gapSec = items[i].gapAfterSec ?? CHUNK_GAP_SECONDS;
+      const gapBytesLen = Math.max(0, Math.round(first.sampleRate * gapSec) * first.blockAlign);
+      if (gapBytesLen > 0) {
+        pcmParts.push(new Uint8Array(gapBytesLen));
+      }
     }
   }
 
@@ -367,50 +484,77 @@ async function requestSpeechChunk(
   text: string,
   voiceName: AIVoiceName,
   token: string,
-  userId?: string
-): Promise<{ arrayBuffer: ArrayBuffer; model?: string; cached: boolean }> {
-  const res = await fetch(GEMINI_SPEECH_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-API-Token': token,
-    },
-    body: JSON.stringify({
-      text,
-      voice: voiceName,
-      ...(userId ? { userId } : {}),
-    }),
-  });
+  userId?: string,
+  style?: string
+): Promise<{ arrayBuffer: ArrayBuffer; model?: string; cached: boolean; styleFallback?: boolean }> {
+  const send = async (styleValue?: string) => {
+    const res = await fetch(GEMINI_SPEECH_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Token': token,
+      },
+      body: JSON.stringify({
+        text,
+        voice: voiceName,
+        ...(styleValue ? { style: styleValue } : {}),
+        ...(userId ? { userId } : {}),
+      }),
+    });
 
-  if (!res.ok) {
-    let parsedBody: unknown = null;
-    let fallbackText = '';
-    try {
-      fallbackText = await res.text();
-      parsedBody = JSON.parse(fallbackText);
-    } catch {
-      /* response body was not JSON */
+    if (!res.ok) {
+      let parsedBody: unknown = null;
+      let fallbackText = '';
+      try {
+        fallbackText = await res.text();
+        parsedBody = JSON.parse(fallbackText);
+      } catch {
+        /* response body was not JSON */
+      }
+      throw buildServerError(res.status, parsedBody, fallbackText);
     }
-    throw buildServerError(res.status, parsedBody, fallbackText);
-  }
 
-  const arrayBuffer = await res.arrayBuffer();
-  if (arrayBuffer.byteLength <= 44) {
-    throw new Error('No audio data received from AI Voice service.');
-  }
+    const arrayBuffer = await res.arrayBuffer();
+    if (arrayBuffer.byteLength <= 44) {
+      throw new Error('No audio data received from AI Voice service.');
+    }
 
-  return {
-    arrayBuffer,
-    model: res.headers.get('X-Speech-Model') || undefined,
-    cached: res.headers.get('X-Speech-Cache') === 'hit',
+    return {
+      arrayBuffer,
+      model: res.headers.get('X-Speech-Model') || undefined,
+      cached: res.headers.get('X-Speech-Cache') === 'hit',
+    };
   };
+
+  try {
+    return await send(style);
+  } catch (err) {
+    // Only gemini-3.8-flash-tts supports speech_metadata style; fallback models
+    // return HTTP 400 when style is present. Retry once without style if a 400
+    // attempt occurred so generation can still succeed on the fallback model.
+    if (
+      style &&
+      err instanceof AIVoiceError &&
+      err.info.attempts?.some((a) => a.status === 400)
+    ) {
+      const retry = await send(undefined);
+      return { ...retry, styleFallback: true };
+    }
+    throw err;
+  }
 }
 
 export async function generateAIVoice(
   text: string,
   voiceName: AIVoiceName = 'Kore',
-  onProgress?: (status: string) => void
+  optionsOrProgress?: GenerateAIVoiceOptions | ((status: string) => void)
 ): Promise<GeneratedAIVoice> {
+  const options: GenerateAIVoiceOptions =
+    typeof optionsOrProgress === 'function'
+      ? { onProgress: optionsOrProgress }
+      : (optionsOrProgress || {});
+  const { pace, onProgress } = options;
+
   const token = readStoredToken();
   if (!token) {
     throw new AIVoiceError({
@@ -421,32 +565,36 @@ export async function generateAIVoice(
     });
   }
 
-  const chunks = splitTextIntoChunks(text);
-  if (chunks.length === 0) {
+  const { segments, usedParagraphSplit } = splitTextIntoSpeechSegments(text, pace?.paraPauseSec);
+  if (segments.length === 0) {
     throw new Error('Enter some text before generating AI voice.');
   }
 
+  const paceWpm = clampWpm(pace?.wpm);
+  const style = pace ? buildSpeechStyle(pace, !usedParagraphSplit) : undefined;
   const user = readStoredUser();
-  const buffers: ArrayBuffer[] = [];
+  const wavItems: { buffer: ArrayBuffer; gapAfterSec: number }[] = [];
   let model: string | undefined;
   let allCached = true;
+  let styleFallback = false;
 
-  for (let i = 0; i < chunks.length; i++) {
-    if (chunks.length > 1) {
-      onProgress?.(`Generating part ${i + 1} of ${chunks.length}...`);
+  for (let i = 0; i < segments.length; i++) {
+    if (segments.length > 1) {
+      onProgress?.(`Generating part ${i + 1} of ${segments.length}...`);
     } else {
       onProgress?.('Generating AI voice...');
     }
-    const result = await requestSpeechChunk(chunks[i], voiceName, token, user?.userId);
-    buffers.push(result.arrayBuffer);
+    const result = await requestSpeechChunk(segments[i].text, voiceName, token, user?.userId, style);
+    wavItems.push({ buffer: result.arrayBuffer, gapAfterSec: segments[i].gapAfterSec });
     model = result.model || model;
     allCached = allCached && result.cached;
+    if (result.styleFallback) styleFallback = true;
   }
 
-  const { bytes, duration } = combineWavBuffers(buffers);
-  const fileName = `ai-voice-${voiceName.toLowerCase()}-${Date.now()}.wav`;
+  const { bytes, duration } = combineWavBuffers(wavItems);
+  const fileName = `ai-voice-${voiceName.toLowerCase()}-${paceWpm}wpm-${Date.now()}.wav`;
   const file = new File([bytes], fileName, { type: 'audio/wav' });
   const url = URL.createObjectURL(file);
 
-  return { file, url, duration, model, cached: allCached };
+  return { file, url, duration, model, cached: allCached, style, paceWpm, styleFallback };
 }

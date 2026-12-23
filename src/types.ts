@@ -22,8 +22,14 @@ export interface Voiceover {
   type: 'recorded' | 'ai' | 'extracted';
   text?: string;
   duration?: number;
+  /** Original unscaled source duration (seconds at 1.0x), used to scale timeline length cleanly when speed changes. */
+  baseDuration?: number;
   /** Playback/export volume, 0–1. Missing = 1 (full). */
   volume?: number;
+  /** Playback/export speed multiplier, 0.5–2.0 (pitch-preserving). Missing = 1. */
+  speed?: number;
+  /** Target WPM pace used when generating an AI voiceover. */
+  paceWpm?: number;
   /** Audio track (timeline lane) this sound sits on. Missing = first track. */
   trackId?: string;
 }
